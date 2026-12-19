@@ -161,42 +161,89 @@
     (let ((early-beg (point)))
       (insert "{\\large early}\n")
       (let ((early-end (point)))
-        ;; Nearby top-level chunk (within lookback of \begin{document})
-        (let ((near-beg (point)))
-          (insert "{\\bfseries near}\n")
-          (let ((near-end (point)))
-            (dotimes (_ 300)
-              (insert "Plain paragraph text with {braces} and more words.\n"))
-            (let ((late-beg (point)))
-              (insert "{\\color{blue} late}\n")
-              (let ((late-end (point)))
-                (insert "{\\large line1\n")
-                (let ((inside-beg (point)))
-                  (insert "line2\n")
-                  (let ((inside-end (point)))
-                    (insert "line3}\n\\end{document}\n")
-                    (latex-mode)
-                    (font-lock-mode 1)
-                    (magic-latex-buffer 1)
-                    (font-lock-ensure)
-                    (remove-overlays)
-                    (let ((ml/jit-point (point-max)))
-                      ;; Highlight only the early block first.
-                      (ml/jit-block-highlighter early-beg early-end)
-                      (let ((early-ov (ml/overlay-at (+ early-beg 1) 'category 'ml/ov-block)))
-                        (should early-ov)
-                        ;; Highlighting a nearby top-level chunk does not back up
-                        ;; to \begin{document} or delete early-ov.
-                        (ml/jit-block-highlighter near-beg near-end)
-                        (should (overlay-buffer early-ov))
-                        (should (ml/overlay-at (+ near-beg 1) 'category 'ml/ov-block))
-                        ;; Highlighting a far top-level chunk near EOF preserves early-ov.
-                        (ml/jit-block-highlighter late-beg late-end)
-                        (should (overlay-buffer early-ov))
-                        (should (ml/overlay-at (+ late-beg 1) 'category 'ml/ov-block))
-                        ;; Highlighting inside a local block DOES back up to its opener.
-                        (ml/jit-block-highlighter inside-beg inside-end)
-                        (should (eq 'ml/large (get-char-property inside-beg 'face)))))))))))))))
+        (dotimes (_ 300)
+          (insert "Plain paragraph text with {braces} and more words.\n"))
+        (let ((late-beg (point)))
+          (insert "{\\color{blue} late}\n")
+          (let ((late-end (point)))
+            (insert "{\\large line1\n")
+            (let ((inside-beg (point)))
+              (insert "line2\n")
+              (let ((inside-end (point)))
+                (insert "line3}\n\\end{document}\n")
+                (latex-mode)
+                (font-lock-mode 1)
+                (magic-latex-buffer 1)
+                (font-lock-ensure)
+                (remove-overlays)
+                (let ((ml/jit-point (point-max)))
+                  ;; Highlight only the early block first.
+                  (ml/jit-block-highlighter early-beg early-end)
+                  (let ((early-ov (ml/overlay-at (+ early-beg 1) 'category 'ml/ov-block)))
+                    (should early-ov)
+                    ;; Highlighting a far top-level chunk near EOF preserves early-ov.
+                    (ml/jit-block-highlighter late-beg late-end)
+                    (should (overlay-buffer early-ov))
+                    (should (ml/overlay-at (+ late-beg 1) 'category 'ml/ov-block))
+                    ;; Highlighting inside a local block DOES back up to its opener.
+                    (ml/jit-block-highlighter inside-beg inside-end)
+                    (should (eq 'ml/large (get-char-property inside-beg 'face))))))))))))
+  ;; Top-level declaration right after \begin{document} is picked up within lookback.
+  (with-temp-buffer
+    (insert "\\begin{document}\n\\large\n")
+    (let ((hello-beg (point)))
+      (insert "hello\n")
+      (let ((hello-end (point)))
+        (insert "\\end{document}\n")
+        (latex-mode)
+        (font-lock-mode 1)
+        (magic-latex-buffer 1)
+        (font-lock-ensure)
+        (remove-overlays)
+        (let ((ml/jit-point (point-max)))
+          (ml/jit-block-highlighter hello-beg hello-end)
+          (should (eq 'ml/large (get-char-property hello-beg 'face)))))))
+  ;; Inserting a closing brace >5000 chars into an already-highlighted block
+  ;; refreshes the enclosing overlay and removes the stale face after the brace.
+  (with-temp-buffer
+    (insert "{\\large\n")
+    (dotimes (_ 200)
+      (insert "Long text inside an already highlighted large block.\n"))
+    (let ((split-pos (point)))
+      (insert "after split text\n}\n")
+      (latex-mode)
+      (font-lock-mode 1)
+      (magic-latex-buffer 1)
+      (font-lock-ensure)
+      (remove-overlays)
+      (let ((ml/jit-point (point-max)))
+        (ml/jit-block-highlighter (point-min) (point-max))
+        (should (eq 'ml/large (get-char-property (+ split-pos 2) 'face)))
+        (goto-char split-pos)
+        (insert "}\n")
+        (ml/jit-block-highlighter (- split-pos 10) (+ split-pos 20))
+        (should-not (eq 'ml/large (get-char-property (+ split-pos 3) 'face))))))
+  ;; Bare declaration right above target works even when \begin{document} is >5000 chars away,
+  ;; and in standalone fragments without \begin{document}.
+  (dolist (with-doc '(t nil))
+    (with-temp-buffer
+      (when with-doc
+        (insert "\\begin{document}\n")
+        (dotimes (_ 120)
+          (insert "Filler text line with {balanced} braces to exceed lookback.\n")))
+      (insert "\\large\n")
+      (let ((hello-beg (point)))
+        (insert "hello\n")
+        (let ((hello-end (point)))
+          (when with-doc (insert "\\end{document}\n"))
+          (latex-mode)
+          (font-lock-mode 1)
+          (magic-latex-buffer 1)
+          (font-lock-ensure)
+          (remove-overlays)
+          (let ((ml/jit-point (point-max)))
+            (ml/jit-block-highlighter hello-beg hello-end)
+            (should (eq 'ml/large (get-char-property hello-beg 'face)))))))))
 
 (ert-deftest ml-test/jit-block-aligner-stays-local-at-top-level ()
   (with-temp-buffer
@@ -232,7 +279,87 @@
                              (lambda (ov)
                                (eq (overlay-get ov 'category)
                                    'ml/ov-align-alignment))
-                             (overlays-in inside-beg inside-end)))))))))))))
+                             (overlays-in inside-beg inside-end))))))))))))
+  ;; Inserting \end{center} >5000 chars into an already-aligned environment
+  ;; removes stale alignment overlays after the new \end{center}.
+  (with-temp-buffer
+    (insert "\\begin{center}\n")
+    (dotimes (_ 200)
+      (insert "Long centered paragraph line inside center environment.\n"))
+    (let ((split-pos (point)))
+      (insert "trailing line\n\\end{center}\n")
+      (latex-mode)
+      (font-lock-mode 1)
+      (magic-latex-buffer 1)
+      (font-lock-ensure)
+      (remove-overlays)
+      (let ((ml/jit-point (point-max)))
+        (ml/jit-block-aligner (point-min) (point-max))
+        (should (cl-some (lambda (ov)
+                           (eq (overlay-get ov 'category) 'ml/ov-align-alignment))
+                         (overlays-in split-pos (+ split-pos 10))))
+        (goto-char split-pos)
+        (insert "\\end{center}\n")
+        (let ((after-end (point)))
+          (ml/jit-block-aligner (- split-pos 10) (+ after-end 15))
+          (should-not (cl-some (lambda (ov)
+                                 (eq (overlay-get ov 'category) 'ml/ov-align-alignment))
+                               (overlays-in after-end (+ after-end 10))))))))
+  ;; Appending a line immediately before \end{center} (>5000 chars after opener)
+  ;; aligns the new line, and deleting \end{center} extends alignment to trailing lines.
+  (with-temp-buffer
+    (insert "\\begin{center}\n")
+    (dotimes (_ 200)
+      (insert "Long centered paragraph line inside center environment.\n"))
+    (let ((end-env-pos (point)))
+      (insert "\\end{center}\nafter end line\n")
+      (latex-mode)
+      (font-lock-mode 1)
+      (magic-latex-buffer 1)
+      (font-lock-ensure)
+      (remove-overlays)
+      (let ((ml/jit-point (point-max)))
+        (ml/jit-block-aligner (point-min) (point-max))
+        ;; Insert new line immediately before \end{center} and fontify only the new line.
+        (goto-char end-env-pos)
+        (insert "new line\n")
+        (ml/jit-block-aligner end-env-pos (+ end-env-pos 9))
+        (should (cl-some (lambda (ov)
+                           (eq (overlay-get ov 'category) 'ml/ov-align-alignment))
+                         (overlays-in end-env-pos (+ end-env-pos 1))))
+        ;; Delete \end{center} and fontify around the deletion.
+        (let ((del-pos (+ end-env-pos 9)))
+          (delete-region del-pos (+ del-pos (length "\\end{center}\n")))
+          (ml/jit-block-aligner del-pos (+ del-pos 14))
+          (should (cl-some (lambda (ov)
+                             (eq (overlay-get ov 'category) 'ml/ov-align-alignment))
+                           (overlays-in del-pos (+ del-pos 1))))))))
+  ;; Refreshing an outer center alignment must preserve nested flushright
+  ;; alignments both before and after the edited region.
+  (with-temp-buffer
+    (insert "\\begin{center}\n\\begin{flushright}\n")
+    (let ((right-before (point)))
+      (insert "right before\n\\end{flushright}\n{multi\n")
+      (let ((group-line2 (point)))
+        (insert "line}\n\\begin{flushright}\n")
+        (let ((right-after (point)))
+          (insert "right after\n\\end{flushright}\n\\end{center}\n")
+          (latex-mode)
+          (font-lock-mode 1)
+          (magic-latex-buffer 1)
+          (font-lock-ensure)
+          (remove-overlays)
+          (let ((ml/jit-point (point-max)))
+            (ml/jit-block-aligner (point-min) (point-max))
+            (ml/jit-block-aligner group-line2 (+ group-line2 5))
+            (dolist (pos (list right-before right-after))
+              (let* ((ov (cl-find-if
+                          (lambda (o)
+                            (eq (overlay-get o 'category) 'ml/ov-align-alignment))
+                          (overlays-in pos (1+ pos))))
+                     (disp (and ov (get-text-property 0 'display (overlay-get ov 'before-string)))))
+                (should ov)
+                (should (eq 'right (cadr (plist-get (cdar disp) :align-to))))))))))))
 
 (defconst ml-test/root
   (file-name-directory
@@ -630,34 +757,107 @@
         (should-not (ml/search-suscript-noerror nil (point-max)))
         (should (= pos (point)))
         (should-error (ml/search-suscript nil (point-max)))
-        (should (= pos (point)))))))
+        (should (= pos (point))))))
+  ;; Unmatched block in a narrowed buffer ends at point-max, not buffer-size.
+  (with-temp-buffer
+    (insert "{\\large inside}\ntrailing outside narrow\n")
+    (let ((matcher (ml/block-matcher "\\\\large\\>" nil nil))
+          (ml/jit-point (point-min)))
+      (narrow-to-region 1 14)
+      (goto-char (point-min))
+      (should (funcall matcher (point-max)))
+      (should (= (point-max) (match-end 1))))))
+
+(ert-deftest ml-test/search-regexp-handles-narrowed-point-min ()
+  (with-temp-buffer
+    (insert "% comment\n\\textbf{bold}\n")
+    (put-text-property (point-min) (point-max) 'face 'font-lock-comment-face)
+    (let ((start (save-excursion (goto-char (point-min)) (search-forward "\\textbf") (match-beginning 0))))
+      (narrow-to-region start (point-max))
+      (goto-char (point-min))
+      (let ((ml/jit-point (point-max)))
+        ;; Must not signal args-out-of-range reading (1- (point-min)).
+        (should (ml/search-regexp-noerror "\\\\textbf\\>" (point-max)))
+        (should (= (point-min) (match-beginning 0)))))))
+
+(ert-deftest ml-test/apply-symbol-preserves-match-bounds-across-eval ()
+  (let ((ml/symbols '(("\\\\foo\\>" .
+                       (if (string-match "foo" (match-string 0)) "F" "other"))))
+        (ml/symbol-plan-cache nil)
+        (ml/symbol-plan-source nil)
+        (content "before \\foo after"))
+    (should
+     (equal (ml-test/symbol-snapshot #'ml-test/reference-prettify-symbols content)
+            (ml-test/symbol-snapshot #'ml/prettify-symbols content)))))
+
+(ert-deftest ml-test/prettify-symbols-handles-partial-region-escaped-backslash ()
+  (with-temp-buffer
+    (insert "\\\\\\")
+    (insert "%")
+    (latex-mode)
+    (font-lock-mode 1)
+    (magic-latex-buffer 1)
+    (font-lock-ensure)
+    (remove-overlays)
+    (let ((ml/jit-point (point-max)))
+      ;; Starting at the second backslash in \\\% must still prettify \%.
+      (ml/prettify-symbols 2 (point-max))
+      (let ((ovs (cl-remove-if-not
+                  (lambda (ov) (eq (overlay-get ov 'category) 'ml/ov-pretty))
+                  (overlays-in (point-min) (point-max)))))
+        (should (= 1 (length ovs)))
+        (should (= 3 (overlay-start (car ovs))))
+        (should (= 5 (overlay-end (car ovs))))
+        (should (equal "％" (overlay-get (car ovs) 'display)))))))
 
 (ert-deftest ml-test/minor-mode-strips-and-restores-font-latex-extend-hooks ()
   (with-temp-buffer
     (insert "\\begin{document}\n$\\alpha'$\n\\end{document}\n")
     (latex-mode)
-    (let ((custom-fn (lambda () nil)))
+    (font-lock-mode 1)
+    (let ((custom-1 (lambda () nil))
+          (custom-2 (lambda () nil)))
       (setq-local font-lock-extend-region-functions
                   (list 'font-lock-extend-region-wholelines
                         'font-lock-extend-region-multiline
-                        'font-latex-extend-region-backwards-math
+                        'font-latex-extend-region-backwards-command-with-args
+                        'font-latex-extend-region-backwards-command-in-braces
                         'font-latex-extend-region-backwards-quotation
-                        custom-fn))
+                        'font-latex-extend-region-backwards-math
+                        custom-1))
       (magic-latex-buffer 1)
-      ;; AUCTeX extend-region hooks are removed while built-in and custom hooks stay.
-      (should (equal (list 'font-lock-extend-region-wholelines
-                           'font-lock-extend-region-multiline
-                           custom-fn)
-                     font-lock-extend-region-functions))
-      ;; Re-enabling while active does not clobber the saved value.
+      ;; Only the unused math extend-region hook is removed; multiline command/quote hooks stay.
+      (should-not (memq 'font-latex-extend-region-backwards-math
+                        font-lock-extend-region-functions))
+      (should (memq 'font-latex-extend-region-backwards-command-with-args
+                    font-lock-extend-region-functions))
+      (should (memq 'font-latex-extend-region-backwards-command-in-braces
+                    font-lock-extend-region-functions))
+      (should (memq 'font-latex-extend-region-backwards-quotation
+                    font-lock-extend-region-functions))
+      ;; Intervening hook edits while active are preserved on disable.
+      (remove-hook 'font-lock-extend-region-functions custom-1 t)
+      (add-hook 'font-lock-extend-region-functions custom-2 t t)
       (magic-latex-buffer 1)
       (magic-latex-buffer -1)
-      (should (equal (list 'font-lock-extend-region-wholelines
-                           'font-lock-extend-region-multiline
-                           'font-latex-extend-region-backwards-math
-                           'font-latex-extend-region-backwards-quotation
-                           custom-fn)
-                     font-lock-extend-region-functions)))))
+      (should (memq 'font-latex-extend-region-backwards-math
+                    font-lock-extend-region-functions))
+      (should-not (memq custom-1 font-lock-extend-region-functions))
+      (should (memq custom-2 font-lock-extend-region-functions))))
+  ;; Inherited (non-local) hook list is not made buffer-local on enable/disable.
+  (let ((font-lock-extend-region-functions
+         '(font-lock-extend-region-wholelines
+           font-lock-extend-region-multiline
+           font-latex-extend-region-backwards-math)))
+    (with-temp-buffer
+      (insert "\\begin{document}\n$x$\n\\end{document}\n")
+      (latex-mode)
+      (kill-local-variable 'font-lock-extend-region-functions)
+      (should-not (local-variable-p 'font-lock-extend-region-functions))
+      (magic-latex-buffer 1)
+      (should-not (local-variable-p 'font-lock-extend-region-functions))
+      (magic-latex-buffer -1)
+      (should-not (local-variable-p 'font-lock-extend-region-functions)))))
 
 (ert-deftest ml-test/minor-mode-syntax-table-auctex-and-restore ()
   ;; Built-in latex-mode keeps ml/syntax-table ($ as string quote) and restores prior table.
@@ -672,7 +872,7 @@
       (magic-latex-buffer -1)
       (should (eq orig (syntax-table)))))
   ;; AUCTeX-style syntactic face function keeps $ as math delimiter, sets ' as punctuation,
-  ;; and restores the buffer's original syntax table on disable.
+  ;; restores the buffer's original syntax table on disable, and repeated disable is idempotent.
   (with-temp-buffer
     (insert "$x + \\alpha'$\n")
     (latex-mode)
@@ -684,6 +884,8 @@
       (should (eq ?$ (char-syntax ?$)))
       (should (eq ?. (char-syntax ?\')))
       (should-not (nth 3 (syntax-ppss 3)))
+      (magic-latex-buffer -1)
+      (should (eq auctex-st (syntax-table)))
       (magic-latex-buffer -1)
       (should (eq auctex-st (syntax-table))))))
 

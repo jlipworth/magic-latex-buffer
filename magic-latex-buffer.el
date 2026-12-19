@@ -105,7 +105,10 @@ character composition."
 
 (defcustom magic-latex-block-lookback-limit 5000
   "Maximum number of characters to scan backward for an enclosing block.
-When nil, scan backward without a character limit."
+When nil, scan backward without a character limit.  Existing
+enclosing block and alignment overlays are still refreshed on
+edits regardless of this limit, while cold-start fontification
+only scans back this many characters."
   :type '(choice (integer :tag "Characters")
                  (const :tag "Unlimited" nil))
   :group 'magic-latex-buffer)
@@ -248,6 +251,7 @@ priority is returned. If there's no such overlays, return nil."
   "Skip forward this comment or verbish environment. Return
 non-nil iff the cursor is moved."
   (when (and (not (eobp))             ; return non-nil only when moved
+             (> (point) (point-min))
              (memq (get-text-property (point) 'face)
                    magic-latex-ignored-properties)
              (memq (get-text-property (1- (point)) 'face)
@@ -294,6 +298,7 @@ BOUND, BACKWARD, and POINT-SAFE have the meanings documented by
                      (ml/unescaped-p beg)
                      (not
                       (and (< beg (point-max))
+                           (> beg (point-min))
                            (memq (get-text-property beg 'face)
                                  magic-latex-ignored-properties)
                            (memq (get-text-property (1- beg) 'face)
@@ -576,7 +581,7 @@ will be K-th ARG if succeeded."
               (let* ((content-beg (point))
                      (content-end (if (ml/skip-blocks-noerror 1 t)
                                       (point)
-                                    (1+ (buffer-size))))
+                                    (point-max)))
                      (res (cons command-beg
                                 (cons command-end
                                       (cons content-beg
@@ -622,6 +627,12 @@ will be K-th ARG if succeeded."
     ("yellow" . ml/yellow))
   "An alist of (COLOR . FACE) for \\color{COLOR} declarations.")
 
+(defconst ml/block-command-regexp
+  (concat "\\\\"
+          (regexp-opt (cons "color" (mapcar #'car ml/block-faces)))
+          "\\>")
+  "Regexp matching built-in block declaration commands.")
+
 (defconst ml/block-commands
   (let ((command (ml/block-matcher
                   (concat "\\\\"
@@ -641,16 +652,37 @@ an argument, limit of the search, and does a forward search like
 either a zero-argument function or a sexp which evaluates to a
 face. (match-string 1) will be propertized with the face.")
 
-(defun ml/goto-enclosing-block-start (beg)
-  "Move point to the start of the local block enclosing BEG, or BEG.
+(defun ml/find-unclosed-command-backward (beg bound regex)
+  "Search backward from BEG to BOUND for the outermost unclosed REGEX match.
+Return the start position of that match, or nil if every match in
+[BOUND, BEG] closes before BEG."
+  (let (outer)
+    (save-excursion
+      (goto-char beg)
+      (while (ml/search-regexp-noerror regex bound t)
+        (let ((cmd-beg (match-beginning 0))
+              (cmd-end (match-end 0)))
+          (unless (save-excursion
+                    (goto-char cmd-end)
+                    (ml/skip-blocks-noerror 1 t nil nil beg))
+            (setq outer cmd-beg))
+          (goto-char cmd-beg))))
+    outer))
+
+(defun ml/goto-enclosing-block-start (beg &optional cmd-regex)
+  "Move point to the start of the block enclosing BEG, or BEG.
 Stops at `magic-latex-block-lookback-limit' characters before BEG
-and does not back up to \\begin{document} or the start of buffer."
+when that option is non-nil.  When no enclosing opener is found
+within the limit and CMD-REGEX is non-nil, still back up to any
+unclosed top-level declaration matching CMD-REGEX within the limit."
   (goto-char beg)
   (let ((bound (when magic-latex-block-lookback-limit
                  (max (point-min) (- beg magic-latex-block-lookback-limit)))))
-    (when (ml/skip-blocks-noerror 1 nil t nil bound)
-      (when (looking-at-p "\\\\begin[ \t]*{document}")
-        (goto-char beg))))
+    (unless (ml/skip-blocks-noerror 1 nil t nil bound)
+      (when cmd-regex
+        (let ((decl (ml/find-unclosed-command-backward beg bound cmd-regex)))
+          (when decl
+            (goto-char decl))))))
   (point))
 
 (defun ml/make-block-overlay (command-beg command-end content-beg content-end &rest props)
@@ -662,6 +694,7 @@ with. The content overlay will have PROPS as its properties."
          (ov2 (make-overlay content-beg content-end)))
     (overlay-put ov1 'category 'ml/ov-block)
     (overlay-put ov1 'partner ov2)
+    (overlay-put ov2 'ml/block-owner ov1)
     (while props
       (overlay-put ov2 (car props) (cadr props))
       (setq props (cddr props)))
@@ -675,22 +708,44 @@ BEG END."
       (delete-overlay (overlay-get ov 'partner))
       (delete-overlay ov))))
 
+(defun ml/refresh-enclosing-block-overlays (scan-beg end)
+  "Update endpoints of existing block overlays starting before SCAN-BEG
+that overlap [SCAN-BEG, END]."
+  (dolist (ov (overlays-in (max (point-min) (1- scan-beg)) end))
+    (let ((owner (overlay-get ov 'ml/block-owner)))
+      (when (and owner
+                 (overlay-buffer owner)
+                 (>= (overlay-start ov) (point-min))
+                 (< (overlay-start owner) scan-beg))
+        (save-excursion
+          (goto-char (overlay-start ov))
+          (let ((new-end (if (ml/skip-blocks-noerror 1 t)
+                             (point)
+                           (point-max))))
+            (move-overlay ov (overlay-start ov) new-end)))))))
+
 (defun ml/jit-block-highlighter (beg end)
   (when magic-latex-enable-block-highlight
     (save-excursion
-      (ml/goto-enclosing-block-start beg)
-      (ml/remove-block-overlays (point) end)
-      (dolist (command ml/block-commands)
-        (save-excursion
-          (let ((face-spec (cdr command)))
-            (while (funcall (car command) end)
-              (ml/make-block-overlay (match-beginning 0) (match-end 0)
-                                     (match-beginning 1) (match-end 1)
-                                     'face (if (functionp face-spec)
-                                               (funcall face-spec)
-                                             (eval face-spec))))))))))
+      (let ((scan-beg (ml/goto-enclosing-block-start beg ml/block-command-regexp)))
+        (ml/refresh-enclosing-block-overlays scan-beg end)
+        (ml/remove-block-overlays scan-beg end)
+        (dolist (command ml/block-commands)
+          (save-excursion
+            (goto-char scan-beg)
+            (let ((face-spec (cdr command)))
+              (while (funcall (car command) end)
+                (ml/make-block-overlay (match-beginning 0) (match-end 0)
+                                       (match-beginning 1) (match-end 1)
+                                       'face (if (functionp face-spec)
+                                                 (funcall face-spec)
+                                               (eval face-spec)))))))))))
 
 ;; + block aligner
+
+(defconst ml/align-command-regexp
+  "\\\\\\(?:centering\\>\\|raggedleft\\>\\|raggedright\\>\\|begin{\\(?:center\\|flushleft\\|flushright\\|quot\\(?:e\\|ation\\)\\|leftbar\\)}\\)"
+  "Regexp matching built-in block alignment commands.")
 
 (defconst ml/align-commands
   `((,(ml/block-matcher "\\\\\\(?:centering\\>\\|begin{center}\\)" nil nil) . center)
@@ -708,42 +763,46 @@ needed. POSITION can be one of 'center 'right 'left 'quote.")
 property, which is bound to the list of all alignment
 overlay(s)."
   (save-excursion
-    (goto-char content-end)
-    (end-of-line 0)
-    (setq content-end (point))
-    (when (< content-beg content-end)
-      (remove-overlays content-beg content-end 'category 'ml/ov-align-alignment)
-      (let ((ov (make-overlay command-beg command-end))
-            ovs)
-        (goto-char content-beg)
-        (forward-line 1)
-        (while (<= (line-end-position) content-end)
-          (cond ((ml/search-regexp-noerror "{\\|\\\\begin\\_>" (min content-end (line-end-position)))
-                 (let* ((block-end (save-excursion
-                                     (if (ml/skip-blocks-noerror 1)
-                                         (point)
-                                       (point-max))))
-                        (bols (list (line-beginning-position)))
-                        (width (ml/column-at-eol))
-                        (indentation (ml/column-at-indentation)))
-                   (while (progn
-                            (forward-line 1)
-                            (< (point) block-end))
-                     (push (point) bols)
-                     (setq width       (max width (ml/column-at-eol))
-                           indentation (min indentation (ml/column-at-indentation))))
-                   (setq ovs (nconc (mapcar
-                                     (lambda (p)
-                                       (ml/make-align-overlay-1 p width indentation position))
-                                     bols)
-                                    ovs))))
-                (t
-                 (push (ml/make-align-overlay-1
-                        (point) (ml/column-at-eol) (ml/column-at-indentation) position)
-                       ovs)
-                 (forward-line 1))))
-        (overlay-put ov 'category 'ml/ov-align)
-        (overlay-put ov 'partners ovs)))))
+    (let ((raw-content-end content-end))
+      (goto-char content-end)
+      (end-of-line 0)
+      (setq content-end (point))
+      (when (< content-beg content-end)
+        (remove-overlays content-beg content-end 'category 'ml/ov-align-alignment)
+        (let ((ov (make-overlay command-beg command-end))
+              (range-ov (make-overlay content-beg raw-content-end))
+              ovs)
+          (goto-char content-beg)
+          (forward-line 1)
+          (while (<= (line-end-position) content-end)
+            (cond ((ml/search-regexp-noerror "{\\|\\\\begin\\_>" (min content-end (line-end-position)))
+                   (let* ((block-end (save-excursion
+                                       (if (ml/skip-blocks-noerror 1)
+                                           (point)
+                                         (point-max))))
+                          (bols (list (line-beginning-position)))
+                          (width (ml/column-at-eol))
+                          (indentation (ml/column-at-indentation)))
+                     (while (progn
+                              (forward-line 1)
+                              (< (point) block-end))
+                       (push (point) bols)
+                       (setq width       (max width (ml/column-at-eol))
+                             indentation (min indentation (ml/column-at-indentation))))
+                     (setq ovs (nconc (mapcar
+                                       (lambda (p)
+                                         (ml/make-align-overlay-1 p width indentation position))
+                                       bols)
+                                      ovs))))
+                  (t
+                   (push (ml/make-align-overlay-1
+                          (point) (ml/column-at-eol) (ml/column-at-indentation) position)
+                         ovs)
+                   (forward-line 1))))
+          (overlay-put range-ov 'ml/align-owner ov)
+          (push range-ov ovs)
+          (overlay-put ov 'category 'ml/ov-align)
+          (overlay-put ov 'partners ovs))))))
 
 (defun ml/make-align-overlay-1 (pos width indentation position)
   "*internal function for `ml/make-align-overlay'*"
@@ -765,17 +824,76 @@ between BEG and END."
       (mapc 'delete-overlay (overlay-get ov 'partners))
       (delete-overlay ov))))
 
+(defun ml/rebuild-align-owner (owner)
+  "Rebuild alignment overlays for command overlay OWNER.
+Return the new content end position, or nil."
+  (when (overlay-buffer owner)
+    (let ((owner-beg (overlay-start owner))
+          (owner-end (overlay-end owner))
+          new-end)
+      (mapc #'delete-overlay (overlay-get owner 'partners))
+      (delete-overlay owner)
+      (dolist (command ml/align-commands)
+        (save-excursion
+          (goto-char owner-beg)
+          (when (and (funcall (car command) owner-end)
+                     (= (match-beginning 0) owner-beg))
+            (setq new-end (match-end 1))
+            (ml/make-align-overlay (match-beginning 0) (match-end 0)
+                                   (match-beginning 1) new-end
+                                   (cdr command)))))
+      new-end)))
+
+(defun ml/refresh-enclosing-align-overlays (scan-beg end)
+  "Refresh existing alignment overlays starting before SCAN-BEG
+that overlap [SCAN-BEG, END], preserving nested alignments."
+  (let (owners
+        (max-span-end end))
+    (dolist (ov (overlays-in (max (point-min) (1- scan-beg)) end))
+      (let ((owner (overlay-get ov 'ml/align-owner)))
+        (when (and owner
+                   (overlay-buffer owner)
+                   (>= (overlay-start owner) (point-min))
+                   (< (overlay-start owner) scan-beg))
+          (setq max-span-end (max max-span-end (overlay-end ov)))
+          (unless (memq owner owners)
+            (push owner owners)))))
+    (when owners
+      (setq owners (sort owners (lambda (a b) (< (overlay-start a) (overlay-start b)))))
+      (let ((outermost-beg (overlay-start (car owners)))
+            rebuilt-starts)
+        (dolist (owner owners)
+          (let ((start (overlay-start owner))
+                (new-end (ml/rebuild-align-owner owner)))
+            (push start rebuilt-starts)
+            (when new-end
+              (setq max-span-end (max max-span-end new-end)))))
+        ;; Rebuilding an outer alignment wipes nested alignment overlays across
+        ;; its span; rebuild nested owners outside [SCAN-BEG, END) in order.
+        (let (nested)
+          (dolist (ov (overlays-in outermost-beg max-span-end))
+            (when (and (eq (overlay-get ov 'category) 'ml/ov-align)
+                       (let ((pos (overlay-start ov)))
+                         (and (not (memq pos rebuilt-starts))
+                              (or (< pos scan-beg) (>= pos end)))))
+              (push ov nested)))
+          (setq nested (sort nested (lambda (a b) (< (overlay-start a) (overlay-start b)))))
+          (dolist (owner nested)
+            (ml/rebuild-align-owner owner)))))))
+
 (defun ml/jit-block-aligner (beg end)
   (when magic-latex-enable-block-align
     (save-excursion
-      (ml/goto-enclosing-block-start beg)
-      (ml/remove-align-overlays (point) end)
-      (dolist (command ml/align-commands)
-        (save-excursion
-          (while (funcall (car command) end)
-            (ml/make-align-overlay (match-beginning 0) (match-end 0)
-                                   (match-beginning 1) (match-end 1)
-                                   (cdr command))))))))
+      (let ((scan-beg (ml/goto-enclosing-block-start beg ml/align-command-regexp)))
+        (ml/refresh-enclosing-align-overlays scan-beg end)
+        (ml/remove-align-overlays scan-beg end)
+        (dolist (command ml/align-commands)
+          (save-excursion
+            (goto-char scan-beg)
+            (while (funcall (car command) end)
+              (ml/make-align-overlay (match-beginning 0) (match-end 0)
+                                     (match-beginning 1) (match-end 1)
+                                     (cdr command)))))))))
 
 ;; + pretty symbol/suscript
 
@@ -1250,10 +1368,11 @@ When PREFIX is non-nil, the regexp must start with PREFIX."
      ("\\lbrace" . "⎨") ("\\rbrace" . "⎬")
      ("\\lBrack" . ,(compose-chars ?\[ '(cr cl -90 0) ?\[))
      ("\\rBrack" . ,(compose-chars ?\] '(cr cl -90 0) ?\])))
-    ;; Non-word literal symbols extracted from built-in rules
+    ;; Non-word literal symbols extracted from built-in rules (excluding \\,
+    ;; which is searched in its own segment so a rejected escaped \\ at a
+    ;; partial-region boundary cannot consume the leading \ of \% or \$).
     (literal
      ("~" . "␣") ("\\," . "␣") ("\\;" . "␣") ("\\ " . "␣")
-     ("\\\\" . "⏎")
      ("\\$" . "＄") ("\\%" . "％") ("\\#" . "＃") ("\\_" . "＿")
      ("&" . ,(compose-chars ?& ?|))
      ("\\{" . "⎨") ("\\}" . "⎬") ("\\|" . "║")
@@ -1354,6 +1473,7 @@ render the same in this order."
       ,(list 'exact
              (concat (regexp-opt (nreverse word-sources) t) "\\>")
              word-table)
+      ,(list 'regexp "\\\\\\\\" "⏎")
       ,(list 'exact
              (regexp-opt (nreverse lit-sources) t)
              lit-table)
@@ -1377,8 +1497,10 @@ render the same in this order."
   "Create a pretty overlay for the current SYMBOL match.
 SYMBOL may be a precomputed display string, a zero-argument
 function returning a display string, or a `(REGEXP . EXPR)' rule."
-  (let* ((old-overlay
-          (ml/overlay-at (match-beginning 0) 'category 'ml/ov-pretty))
+  (let* ((beg (match-beginning 0))
+         (end (match-end 0))
+         (old-overlay
+          (ml/overlay-at beg 'category 'ml/ov-pretty))
          (priority-base
           (and old-overlay (or (overlay-get old-overlay 'priority) 1)))
          (old-display (and old-overlay (overlay-get old-overlay 'display))))
@@ -1389,7 +1511,7 @@ function returning a display string, or a `(REGEXP . EXPR)' rule."
                    (t (let ((expr (cdr symbol)))
                         (if (stringp expr) expr (eval expr)))))))
         (ml/make-pretty-overlay
-         (match-beginning 0) (match-end 0)
+         beg end
          'priority (when old-overlay (1+ priority-base))
          'display (propertize display 'display old-display))))))
 
@@ -1514,13 +1636,12 @@ the command name."
 (defvar-local ml/saved-syntax-table nil
   "Buffer syntax table before `magic-latex-buffer' was enabled.")
 
-(defvar-local ml/saved-extend-region-functions nil
-  "Saved `(LOCAL-P . VALUE)' of `font-lock-extend-region-functions'.")
+(defvar-local ml/removed-extend-region-functions nil
+  "AUCTeX `font-lock-extend-region-functions' removed while active.")
 
-(defun ml/font-latex-extend-region-p (fn)
-  "Return non-nil when FN is an AUCTeX `font-latex-extend-region-*' hook."
-  (and (symbolp fn)
-       (string-prefix-p "font-latex-extend-region-" (symbol-name fn))))
+(defconst ml/redundant-extend-region-functions
+  '(font-latex-extend-region-backwards-math)
+  "AUCTeX extend-region hooks unused by `ml/keywords'.")
 
 (defun ml/select-syntax-table ()
   "Return the syntax table to use for `magic-latex-buffer' in this buffer.
@@ -1548,15 +1669,12 @@ verbatim; only treat apostrophe as punctuation for symbol boundaries."
           (setq ml/saved-syntax-table (syntax-table)))
         (set-syntax-table (ml/select-syntax-table))
         (font-lock-add-keywords nil ml/keywords 'set)
-        (when (cl-some #'ml/font-latex-extend-region-p
-                       font-lock-extend-region-functions)
-          (unless ml/saved-extend-region-functions
-            (setq ml/saved-extend-region-functions
-                  (cons (local-variable-p 'font-lock-extend-region-functions)
-                        (copy-sequence font-lock-extend-region-functions))))
-          (setq-local font-lock-extend-region-functions
-                      (cl-remove-if #'ml/font-latex-extend-region-p
-                                    font-lock-extend-region-functions)))
+        (when (local-variable-p 'font-lock-extend-region-functions)
+          (dolist (fn ml/redundant-extend-region-functions)
+            (when (memq fn font-lock-extend-region-functions)
+              (remove-hook 'font-lock-extend-region-functions fn t)
+              (unless (memq fn ml/removed-extend-region-functions)
+                (push fn ml/removed-extend-region-functions)))))
         (jit-lock-register 'ml/jit-prettifier)
         (jit-lock-register 'ml/jit-block-highlighter)
         (jit-lock-register 'ml/jit-block-aligner)
@@ -1570,14 +1688,9 @@ verbatim; only treat apostrophe as punctuation for symbol boundaries."
                          "{\\(" iimage-mode-image-filename-regex "\\)}") . 1)))
         (when magic-latex-enable-inline-image (iimage-mode 1)))
     (remove-hook 'post-command-hook 'ml/post-command-function t)
-    (set-syntax-table (or ml/saved-syntax-table tex-mode-syntax-table))
-    (setq ml/saved-syntax-table nil)
-    (when ml/saved-extend-region-functions
-      (if (car ml/saved-extend-region-functions)
-          (setq-local font-lock-extend-region-functions
-                      (cdr ml/saved-extend-region-functions))
-        (kill-local-variable 'font-lock-extend-region-functions))
-      (setq ml/saved-extend-region-functions nil))
+    (when ml/saved-syntax-table
+      (set-syntax-table ml/saved-syntax-table)
+      (setq ml/saved-syntax-table nil))
     (jit-lock-unregister 'ml/jit-prettifier)
     (jit-lock-unregister 'ml/jit-block-highlighter)
     (jit-lock-unregister 'ml/jit-block-aligner)
@@ -1585,7 +1698,17 @@ verbatim; only treat apostrophe as punctuation for symbol boundaries."
     (ml/remove-block-overlays (point-min) (point-max))
     (ml/remove-pretty-overlays (point-min) (point-max))
     (ml/remove-align-overlays (point-min) (point-max))
-    (font-lock-refresh-defaults)
+    (let ((had-local-extend (local-variable-p 'font-lock-extend-region-functions))
+          (saved-extend (and (local-variable-p 'font-lock-extend-region-functions)
+                             (copy-sequence font-lock-extend-region-functions))))
+      (font-lock-refresh-defaults)
+      (if had-local-extend
+          (setq-local font-lock-extend-region-functions saved-extend)
+        (kill-local-variable 'font-lock-extend-region-functions)))
+    (when ml/removed-extend-region-functions
+      (dolist (fn (nreverse ml/removed-extend-region-functions))
+        (add-hook 'font-lock-extend-region-functions fn t t))
+      (setq ml/removed-extend-region-functions nil))
     (iimage-mode -1)))
 
 ;; + provide
