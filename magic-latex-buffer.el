@@ -226,11 +226,15 @@ for correct inline-math recognition. Also make the quote ' be considered a delim
   "Return an overlay at point, whose property PROP is VAL. If
 some overlays satisfy the condition, overlay with the highest
 priority is returned. If there's no such overlays, return nil."
-  (cl-some (lambda (ov) (when (equal (overlay-get ov prop) val) ov))
-           (sort (overlays-at point)
-                 (lambda (a b) (let ((pa (overlay-get a 'priority))
-                                     (pb (overlay-get b 'priority)))
-                                 (or (null pb) (and pa (>= pa pb))))))))
+  (let (best best-prio)
+    (dolist (ov (overlays-at point))
+      (when (equal (overlay-get ov prop) val)
+        (let ((prio (overlay-get ov 'priority)))
+          (when (or (null best)
+                    (and prio (or (null best-prio) (> prio best-prio))))
+            (setq best ov
+                  best-prio prio)))))
+    best))
 
 (defun ml/column-at-eol ()
   (save-excursion (end-of-line) (current-column)))
@@ -1202,15 +1206,21 @@ regexps.  The built-in rules render the same in this order."
                (gethash (match-string-no-properties 1) (nth 2 segment))
              (nth 2 segment))))))))
 
+(defun ml/delete-overlay (ov &rest _)
+  "Delete overlay OV when its covered text is modified."
+  (delete-overlay ov))
+
+(defconst ml/pretty-overlay-hooks (list #'ml/delete-overlay)
+  "Modification hooks shared by overlays created with `ml/make-pretty-overlay'.")
+
 (defun ml/make-pretty-overlay (from to &rest props)
   "Make an overlay from FROM to TO, that has PROPS as its
 properties. The overlay is removed as soon as the text between
 FROM and TO is modified."
-  (let* ((ov (make-overlay from to))
-         (hooks (list `(lambda (&rest _) (delete-overlay ,ov)))))
+  (let ((ov (make-overlay from to)))
     (overlay-put ov 'category 'ml/ov-pretty)
-    (overlay-put ov 'modification-hooks hooks)
-    (overlay-put ov 'insert-in-front-hooks hooks)
+    (overlay-put ov 'modification-hooks ml/pretty-overlay-hooks)
+    (overlay-put ov 'insert-in-front-hooks ml/pretty-overlay-hooks)
     (while props
       (overlay-put ov (car props) (cadr props))
       (setq props (cddr props)))
@@ -1295,10 +1305,12 @@ the command name."
 ;; + activate
 
 (defun ml/post-command-function ()
-  (let ((ov (ml/overlay-at (point) 'category 'ml/ov-pretty))
-        (message-log-max nil)) ; do not to insert to *Messages* buffer
-    (when (and ov magic-latex-enable-minibuffer-echo)
-      (message (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))))))
+  (when magic-latex-enable-minibuffer-echo
+    (let ((ov (ml/overlay-at (point) 'category 'ml/ov-pretty))
+          (message-log-max nil)) ; do not insert to *Messages* buffer
+      (when ov
+        (message "%s" (buffer-substring-no-properties
+                       (overlay-start ov) (overlay-end ov)))))))
 
 (defvar-local ml/saved-syntax-table nil
   "Buffer syntax table before `magic-latex-buffer' was enabled.")

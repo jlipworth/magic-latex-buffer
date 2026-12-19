@@ -649,4 +649,58 @@
       (magic-latex-buffer -1)
       (should (eq auctex-st (syntax-table))))))
 
+(ert-deftest ml-test/overlay-at-selects-highest-priority-without-sorting ()
+  (with-temp-buffer
+    (insert "abcdef")
+    (let ((other (make-overlay 1 6))
+          (no-prio (make-overlay 1 6))
+          (low (make-overlay 1 6))
+          (high (make-overlay 1 6)))
+      (overlay-put other 'category 'other)
+      (overlay-put other 'priority 999)
+      (overlay-put no-prio 'category 'ml/ov-pretty)
+      (overlay-put low 'category 'ml/ov-pretty)
+      (overlay-put low 'priority 1)
+      (overlay-put high 'category 'ml/ov-pretty)
+      (overlay-put high 'priority 5)
+      (should (eq high (ml/overlay-at 3 'category 'ml/ov-pretty)))
+      (delete-overlay high)
+      (should (eq low (ml/overlay-at 3 'category 'ml/ov-pretty)))
+      (delete-overlay low)
+      (should (eq no-prio (ml/overlay-at 3 'category 'ml/ov-pretty)))
+      (delete-overlay no-prio)
+      (should-not (ml/overlay-at 3 'category 'ml/ov-pretty)))))
+
+(ert-deftest ml-test/make-pretty-overlay-shares-hook-and-deletes-on-edit ()
+  (with-temp-buffer
+    (insert "\\alpha \\beta")
+    (let ((ov1 (ml/make-pretty-overlay 1 7 'display "α"))
+          (ov2 (ml/make-pretty-overlay 8 13 'display "β")))
+      (should (eq (overlay-get ov1 'modification-hooks)
+                  (overlay-get ov2 'modification-hooks)))
+      ;; Modifying inside deletes ov1.
+      (goto-char 3)
+      (insert "x")
+      (should-not (overlay-buffer ov1))
+      (should (overlay-buffer ov2))
+      ;; Inserting in front deletes ov2.
+      (goto-char (overlay-start ov2))
+      (insert "y")
+      (should-not (overlay-buffer ov2)))))
+
+(ert-deftest ml-test/post-command-function-handles-percent-and-disabled-echo ()
+  (with-temp-buffer
+    (insert "\\%")
+    (ml/make-pretty-overlay 1 3 'display "％")
+    (goto-char 1)
+    ;; Echoing \% must not fail as a format string.
+    (let ((inhibit-message t)
+          (magic-latex-enable-minibuffer-echo t))
+      (should (equal "\\%" (ml/post-command-function))))
+    ;; Disabled echo short-circuits before inspecting overlays.
+    (let ((magic-latex-enable-minibuffer-echo nil))
+      (cl-letf (((symbol-function 'ml/overlay-at)
+                 (lambda (&rest _) (error "should not be called"))))
+        (should-not (ml/post-command-function))))))
+
 ;;; magic-latex-buffer-test.el ends here
