@@ -544,4 +544,54 @@
                   (ml-test/symbol-snapshot
                    #'ml/prettify-symbols "$\\lhd \\not\\lhd$")))))
 
+(ert-deftest ml-test/matchers-are-iterative-and-restore-point ()
+  ;; Command matcher skips many invalid commands iteratively and restores point.
+  (with-temp-buffer
+    (dotimes (_ 2000)
+      (insert "\\textbf no-brace "))
+    (let ((expected (point))
+          (matcher (ml/command-matcher "\\\\textbf\\>" nil 1))
+          (ml/jit-point (point-min)))
+      (insert "\\textbf{ok}")
+      (goto-char (point-min))
+      (should (funcall matcher (point-max)))
+      (should (= expected (match-beginning 0)))
+      (should (equal "ok" (match-string 1)))
+      (let ((pos (point)))
+        (should-not (funcall matcher (point-max)))
+        (should (= pos (point)))
+        (should-error (ml/search-command "\\\\textbf\\>" nil 1 nil (point-max)))
+        (should (= pos (point))))))
+  ;; Block matcher skips many invalid commands iteratively and restores point.
+  (with-temp-buffer
+    (dotimes (_ 2000)
+      (insert "\\color no-brace "))
+    (let ((expected (point))
+          (matcher (ml/block-matcher "\\\\color" nil 1))
+          (ml/jit-point (point-min)))
+      (insert "{\\color{red} text}")
+      (goto-char (point-min))
+      (should (funcall matcher (point-max)))
+      (should (= (1+ expected) (match-beginning 0)))
+      (should (equal "red" (match-string 2)))
+      (should (equal " text" (match-string 1)))
+      (let ((pos (point)))
+        (should-not (funcall matcher (point-max)))
+        (should (= pos (point)))
+        (should-error (ml/search-block "\\\\color" nil 1 nil (point-max)))
+        (should (= pos (point))))))
+  ;; Suscript search skips unmatched brace and restores point on failure.
+  (with-temp-buffer
+    (insert "a_{unterminated b_2")
+    (let ((ml/jit-point (point-min)))
+      (goto-char (point-min))
+      (should (ml/search-suscript-noerror nil (point-max)))
+      (should (equal "_" (match-string 0)))
+      (should (equal "2" (match-string 1)))
+      (let ((pos (point)))
+        (should-not (ml/search-suscript-noerror nil (point-max)))
+        (should (= pos (point)))
+        (should-error (ml/search-suscript nil (point-max)))
+        (should (= pos (point)))))))
+
 ;;; magic-latex-buffer-test.el ends here

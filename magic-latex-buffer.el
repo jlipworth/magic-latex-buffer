@@ -356,6 +356,29 @@ examples:
     ('unexpected (error "unexpected end-of-block"))
     (_ (error "unmatched blocks"))))
 
+(defun ml/read-args-noerror (&optional option args)
+  "Like `ml/read-args', but return (t . MATCH-DATA) or nil on failure."
+  (let ((ok t)
+        res)
+    (while (and ok option (looking-at " *\\["))
+      (unless (ml/skip-blocks-noerror 0)
+        (setq ok nil)))
+    (when (and ok args)
+      (let ((i 0))
+        (while (and ok (< i args))
+          (if (not (looking-at " *{"))
+              (setq ok nil)
+            (push (match-end 0) res)
+            (if (ml/skip-blocks-noerror 0 nil nil t)
+                (push (1- (point)) res)
+              (setq ok nil)))
+          (setq i (1+ i)))))
+    (when ok
+      (when args
+        (setq res (nreverse res))
+        (set-match-data res))
+      (cons t res))))
+
 (defun ml/read-args (&optional option args)
   "Look forward something like \"[OPT]{ARG0}...{ARGn}}\" and
 set (match-string k) to K-th ARG. this function does not moves
@@ -370,7 +393,7 @@ the point."
         (push (match-end 0) res)
         (ml/skip-blocks 0 nil nil t)
         (push (1- (point)) res))
-      (setq res (reverse res))
+      (setq res (nreverse res))
       (set-match-data res)
       res)))
 
@@ -381,22 +404,34 @@ the point."
 \"REGEX[OPT]{ARG1}...{ARGn}\" and moves the cursor just after the
 NAME. (match-string 0) will be NAME and (match-string k) will be
 K-th ARG if succeeded."
-  `(lambda (&optional limit)
-     (ignore-errors
-       (ml/search-command ,regex ,option ,args ,point-safe limit))))
+  (lambda (&optional limit)
+    (ml/search-command-noerror regex option args point-safe limit)))
+
+(defun ml/search-command-noerror (regex &optional option args point-safe limit)
+  "Like `ml/search-command', but return nil on failure instead of signaling."
+  (let ((pos (point))
+        found)
+    (while (and (not found)
+                (ml/search-regexp-noerror regex limit nil point-safe))
+      (let ((beg (match-beginning 0))
+            (end (match-end 0)))
+        (if (and (not option) (not args))
+            (progn
+              (setq found (list beg end))
+              (set-match-data found))
+          (let ((parsed (save-excursion (ml/read-args-noerror option args))))
+            (when parsed
+              (setq found (cons beg (cons end (cdr parsed))))
+              (set-match-data found))))))
+    (if found
+        found
+      (goto-char pos)
+      nil)))
 
 (defun ml/search-command (regex &optional option args point-safe limit)
   "(Internal function for `ml/command-matcher')"
-  (ml/safe-excursion
-   (ml/search-regexp regex limit nil point-safe)
-   (let ((beg (match-beginning 0))
-         (end (match-end 0)))
-     (condition-case nil
-         (let* ((args (save-excursion (ml/read-args option args)))
-                (res (cons beg (cons end args))))
-           (set-match-data res)
-           res)
-       (error (ml/search-command regex option args point-safe limit))))))
+  (or (ml/search-command-noerror regex option args point-safe limit)
+      (signal 'search-failed (list regex))))
 
 (defconst ml/keywords-1
   (let ((headings
@@ -518,30 +553,41 @@ K-th ARG if succeeded."
 the cursor just after the NAME. (match-string 0) will be
 NAME, (match-string 1) will be BODY, and (match-string (1+ k))
 will be K-th ARG if succeeded."
-  `(lambda (&optional limit)
-     (ignore-errors
-       (ml/search-block ,regex ,option ,args ,point-safe limit))))
+  (lambda (&optional limit)
+    (ml/search-block-noerror regex option args point-safe limit)))
+
+(defun ml/search-block-noerror (regex &optional option args point-safe limit)
+  "Like `ml/search-block', but return nil on failure instead of signaling."
+  (let ((pos (point))
+        found)
+    (while (and (not found)
+                (ml/search-regexp-noerror regex limit nil point-safe))
+      (let ((command-beg (match-beginning 0))
+            (command-end (match-end 0)))
+        (save-excursion
+          (let ((parsed (if (or option args)
+                            (ml/read-args-noerror option args)
+                          '(t))))
+            (when parsed
+              (let* ((content-beg (point))
+                     (content-end (if (ml/skip-blocks-noerror 1 t)
+                                      (point)
+                                    (1+ (buffer-size))))
+                     (res (cons command-beg
+                                (cons command-end
+                                      (cons content-beg
+                                            (cons content-end (cdr parsed)))))))
+                (set-match-data res)
+                (setq found res)))))))
+    (if found
+        found
+      (goto-char pos)
+      nil)))
 
 (defun ml/search-block (regex &optional option args point-safe limit)
   "(Internal function for `ml/block-matcher')"
-  (ml/safe-excursion
-   (ml/search-regexp regex limit nil point-safe)
-   (let ((command-beg (match-beginning 0))
-         (command-end (match-end 0)))
-     (condition-case nil
-         (save-excursion
-           (let* ((res (ml/read-args option args))
-                  (content-beg (point))
-                  (content-end (condition-case nil
-                                   (progn (ml/skip-blocks 1 t) (point))
-                                 (error (1+ (buffer-size))))))
-             (setq res (cons command-beg
-                             (cons command-end
-                                   (cons content-beg
-                                         (cons content-end res)))))
-             (set-match-data res)
-             res))
-       (error (ml/search-block regex option args point-safe limit))))))
+  (or (ml/search-block-noerror regex option args point-safe limit)
+      (signal 'search-failed (list regex))))
 
 (defconst ml/block-faces
   '(("tiny" . ml/tiny)
@@ -1175,31 +1221,42 @@ FROM and TO is modified."
 between BEG and END."
   (remove-overlays beg end 'category 'ml/ov-pretty))
 
+(defun ml/search-suscript-noerror (point-safe limit)
+  "Like `ml/search-suscript', but return nil on failure instead of signaling."
+  (let ((pos (point))
+        found)
+    (while (and (not found)
+                (ml/search-regexp-noerror
+                 ;; 1( _^ delims ) 2(  character   |   \  (       command-name          )  | 3( { )  )
+                 "\\([_^][ \t]*\\)\\([^ \t\n\\{}]\\|\\\\\\(?:[a-zA-Z@]+\\**\\|[^ \t\n]\\)\\|\\({\\)\\)"
+                 limit nil point-safe))
+      (let ((delim-beg (match-beginning 1))
+            (delim-end (match-end 1))
+            (body-beg (match-beginning 2))
+            (body-end (match-end 2))
+            (brace-beg (match-beginning 3)))
+        (if (not brace-beg)
+            (let ((res (list delim-beg delim-end body-beg body-end)))
+              (goto-char delim-end)
+              (set-match-data res)
+              (setq found res))
+          (when (ml/skip-blocks-noerror 1 nil nil t)
+            (let ((res (list delim-beg delim-end body-beg (point))))
+              (goto-char delim-end)
+              (set-match-data res)
+              (setq found res))))))
+    (if found
+        found
+      (goto-char pos)
+      nil)))
+
 (defun ml/search-suscript (point-safe limit)
   "Search forward something like \"^{BODY}\" or \"_{BODY}\" and
 set (match-string 0) to \"_\" or \"^\", (match-string 1) to
 \"{BODY}\". when POINT-SAFE is non-nil, the point must not be in
 the command name."
-  (ml/safe-excursion
-   (ml/search-regexp
-    ;; 1( _^ delims ) 2(  character   |   \  (       command-name          )  | 3( { )  )
-    "\\([_^][ \t]*\\)\\([^ \t\n\\{}]\\|\\\\\\(?:[a-zA-Z@]+\\**\\|[^ \t\n]\\)\\|\\({\\)\\)"
-    limit nil point-safe)
-   (let ((delim-beg (match-beginning 1))
-         (delim-end (match-end 1))
-         (body-beg (match-beginning 2))
-         (body-end (match-end 2))
-         (brace-beg (match-beginning 3)))
-     (condition-case nil
-         (let* ((brace-end (when brace-beg
-                             (ml/skip-blocks 1 nil nil t)
-                             (point)))
-                (res (list delim-beg delim-end body-beg
-                           (or brace-end body-end))))
-           (goto-char delim-end)
-           (set-match-data res)
-           res)
-       (error (ml/search-suscript point-safe limit))))))
+  (or (ml/search-suscript-noerror point-safe limit)
+      (signal 'search-failed (list "suscript"))))
 
 (defun ml/jit-prettifier (beg end)
   (goto-char beg)
@@ -1207,7 +1264,7 @@ the command name."
   ;; prettify suscripts
   (when magic-latex-enable-suscript
     (save-excursion
-      (while (ignore-errors (ml/search-suscript t end))
+      (while (ml/search-suscript-noerror t end)
         (let* ((body-beg (match-beginning 1))
                (body-end (match-end 1))
                (delim-beg (match-beginning 0))
