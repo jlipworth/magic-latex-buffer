@@ -299,25 +299,63 @@
                   (< (cadr left) (cadr right)))))))))
 
 (ert-deftest ml-test/symbol-plan-preserves-every-rule ()
-  (let ((rules
-         (apply
-          #'+
-          (mapcar
-           (lambda (segment)
-             (if (eq 'exact (car segment))
-                 (hash-table-count (nth 2 segment))
-               1))
-           (ml/build-symbol-plan)))))
-    (should (= (length ml/symbols) rules))
-    (should (< (length (ml/build-symbol-plan)) (length ml/symbols)))))
+  (let* ((ordered (ml/build-ordered-symbol-plan))
+         (ordered-rules
+          (apply
+           #'+
+           (mapcar
+            (lambda (segment)
+              (if (eq 'exact (car segment))
+                  (hash-table-count (nth 2 segment))
+                1))
+            ordered)))
+         (default-plan (ml/build-symbol-plan)))
+    (should (= (length ml/symbols) ordered-rules))
+    (should (< (length ordered) (length ml/symbols)))
+    (should (< (length default-plan) 10))))
 
 (ert-deftest ml-test/symbol-plan-specializes-only-built-in-table ()
   (let ((plan (ml/build-symbol-plan)))
-    (should (= 2 (cl-count 'exact plan :key #'car)))
+    (should (= 4 (cl-count 'exact plan :key #'car)))
     (should (eq 'exact (car (car plan)))))
   (let* ((ml/symbols (append ml/symbols '(("\\\\foo\\>" . "F"))))
          (plan (ml/build-symbol-plan)))
     (should (eq 'regexp (car (car plan))))))
+
+(ert-deftest ml-test/default-symbol-plan-matches-reference-on-all-batched-rules ()
+  (let ((content
+         (concat
+          ;; Negated alternations
+          "$\\not\\le \\not\\leq \\not\\ge \\not\\geq \\not\\bowtie \\not\\Join$\n"
+          ;; Decoration commands
+          "\\textmd{a} \\textrm{a} \\textsf{a} \\texttt{a} "
+          "\\mathmd{a} \\mathrm{a} \\mathsf{a} \\mathtt{a} \\verb|a|\n"
+          "\\emph{a} \\textit{a} \\textsl{a} \\mathit{a} \\mathsl{a}\n"
+          "\\bm{a} \\boldsymbol{a} \\pmb{a} \\textbf{a} \\textsc{a} \\textup{a}\n"
+          ;; Word alternations & duplicate \wp
+          "$\\le \\leq \\ge \\geq \\bowtie \\Join \\minus \\setminus "
+          "\\cup \\bigcup \\cap \\bigcap \\sqcup \\bigsqcup \\sqcap \\bigsqcap "
+          "\\uplus \\biguplus \\neg \\lnot \\wedge \\bigwedge \\vee \\bigvee "
+          "\\odot \\bigodot \\otimes \\bigotimes \\oplus \\bigoplus "
+          "\\surd \\sqrt \\wp \\epsilon \\varepsilon \\theta \\vartheta "
+          "\\pi \\varpi \\rho \\varrho \\sigma \\varsigma \\phi \\varphi$\n"
+          ;; Other word alternations
+          "\\item \\bibitem \\cite{a} \\Cite{a} \\footnote{a} \\footnotemark "
+          "\\hspace{1em} \\hskip 1em \\quad \\qquad \\newline "
+          "\\lbrace \\rbrace \\lBrack \\rBrack \\backslash \\textbackslash "
+          "\\qed \\Box \\dag \\dagger \\ddag \\ddagger\n"
+          ;; Non-word literals and backslash interactions
+          "a~b a\\,b a\\;b a\\ b a\\\\b \\$ \\% \\# \\_ a&b "
+          "\\{ \\} \\| \\double[ \\double] \\\\\\$ \\\\alpha\n"
+          ;; Remaining literal regexps
+          "\\div) \\rgroup \\texistregistered?\n"
+          ;; All 12 accent rules (including duplicate `\` syntax)
+          "$\\mathbb{R} \\vec{x} \\tilde{x} \\~{x} \\bar{x} \\={x} "
+          "\\dot{x} \\.{x} \\hat{x} \\^{x} \\acute{a} \\'{a} "
+          "\\\"{a} \\H{a} \\ddot{a} \\grave{a} \\`{a} \\check{a} \\breve{a} \\r{a}$\n")))
+    (should
+     (equal (ml-test/symbol-snapshot #'ml-test/reference-prettify-symbols content)
+            (ml-test/symbol-snapshot #'ml/prettify-symbols content)))))
 
 (ert-deftest ml-test/segmented-symbols-match-reference-on-generic-fixture ()
   (let ((content (with-temp-buffer

@@ -1148,26 +1148,218 @@ PREFIX is passed to `ml/exact-symbol-source'."
       (flush-exact-run))
     (nreverse plan)))
 
+(defun ml/expand-command-alternation (pattern start end)
+  "Expand simple finite alternation PATTERN[START..END] into a list of strings.
+Supports literal `[[:alpha:]@]` characters, optional `?`, and
+`\\(...\\)` / `\\(?:...\\)` groups with `\\|` branches.  Return
+nil if PATTERN uses unsupported regexp constructs."
+  (cl-labels
+      ((parse-alt (pos)
+         (let (branches
+               (ok t))
+           (while ok
+             (let ((seq (parse-seq pos)))
+               (if (not seq)
+                   (setq ok nil branches nil)
+                 (setq branches (nconc branches (car seq))
+                       pos (cdr seq))
+                 (if (and (<= (+ pos 2) end)
+                          (eq ?\\ (aref pattern pos))
+                          (eq ?| (aref pattern (1+ pos))))
+                     (setq pos (+ pos 2))
+                   (setq ok nil)))))
+           (when branches
+             (cons branches pos))))
+       (parse-seq (pos)
+         (let ((acc (list ""))
+               (done nil))
+           (while (and (not done) (< pos end))
+             (let ((ch (aref pattern pos)))
+               (cond
+                ;; End of group or branch separator
+                ((and (eq ch ?\\)
+                      (< (1+ pos) end)
+                      (memq (aref pattern (1+ pos)) '(?| ?\))))
+                 (setq done t))
+                ;; Group \( or \(?:
+                ((and (eq ch ?\\)
+                      (< (1+ pos) end)
+                      (eq (aref pattern (1+ pos)) ?\())
+                 (let ((gstart (+ pos 2)))
+                   (when (and (<= (+ gstart 2) end)
+                              (eq ?? (aref pattern gstart))
+                              (eq ?: (aref pattern (1+ gstart))))
+                     (setq gstart (+ gstart 2)))
+                   (let ((inner (parse-alt gstart)))
+                     (if (and inner
+                              (<= (+ (cdr inner) 2) end)
+                              (eq ?\\ (aref pattern (cdr inner)))
+                              (eq ?\) (aref pattern (1+ (cdr inner)))))
+                         (let ((items (car inner))
+                               (next (+ (cdr inner) 2)))
+                           (when (and (< next end) (eq ?? (aref pattern next)))
+                             (setq items (cons "" items)
+                                   next (1+ next)))
+                           (setq acc (cl-loop for prefix in acc
+                                              nconc (mapcar (lambda (s) (concat prefix s))
+                                                            items))
+                                 pos next))
+                       (setq acc nil done t)))))
+                ;; Literal alpha/@ character
+                ((or (and (>= ch ?a) (<= ch ?z))
+                     (and (>= ch ?A) (<= ch ?Z))
+                     (eq ch ?@))
+                 (let ((items (list (char-to-string ch)))
+                       (next (1+ pos)))
+                   (when (and (< next end) (eq ?? (aref pattern next)))
+                     (setq items (cons "" items)
+                           next (1+ next)))
+                   (setq acc (cl-loop for prefix in acc
+                                      nconc (mapcar (lambda (s) (concat prefix s))
+                                                    items))
+                         pos next)))
+                (t
+                 (setq acc nil done t)))))
+           (when acc
+             (cons acc pos)))))
+    (let ((res (parse-alt start)))
+      (when (and res (= (cdr res) end))
+        (car res)))))
+
+(defun ml/expand-command-sources (symbol &optional prefix)
+  "Return list of literal \\COMMAND strings matched by SYMBOL, or nil.
+When PREFIX is non-nil, the regexp must start with PREFIX."
+  (let ((regex (and (string-prefix-p (or prefix "") (car symbol))
+                    (substring (car symbol) (length prefix)))))
+    (when (and regex
+               (string-prefix-p "\\\\" regex)
+               (string-suffix-p "\\>" regex)
+               (> (length regex) 4))
+      (let ((names (ml/expand-command-alternation regex 2 (- (length regex) 2))))
+        (when (and names (cl-every (lambda (s) (> (length s) 0)) names))
+          (mapcar (lambda (name) (concat "\\" name)) names))))))
+
+(defun ml/precompute-symbol-display (symbol)
+  "Evaluate constant built-in SYMBOL display expression once."
+  (let ((expr (cdr symbol)))
+    (if (stringp expr) expr (eval expr))))
+
+(defconst ml/default-extra-symbols
+  `(;; Word-boundary commands extracted from mixed built-in rules
+    (exact
+     ("\\hspace" . "␣") ("\\hskip" . "␣") ("\\quad" . "␣") ("\\qquad" . "␣")
+     ("\\newline" . "⏎")
+     ("\\lbrace" . "⎨") ("\\rbrace" . "⎬")
+     ("\\lBrack" . ,(compose-chars ?\[ '(cr cl -90 0) ?\[))
+     ("\\rBrack" . ,(compose-chars ?\] '(cr cl -90 0) ?\])))
+    ;; Non-word literal symbols extracted from built-in rules
+    (literal
+     ("~" . "␣") ("\\," . "␣") ("\\;" . "␣") ("\\ " . "␣")
+     ("\\\\" . "⏎")
+     ("\\$" . "＄") ("\\%" . "％") ("\\#" . "＃") ("\\_" . "＿")
+     ("&" . ,(compose-chars ?& ?|))
+     ("\\{" . "⎨") ("\\}" . "⎬") ("\\|" . "║")
+     ("\\double[" . ,(compose-chars ?\[ '(cr cl -90 0) ?\[))
+     ("\\double]" . ,(compose-chars ?\] '(cr cl -90 0) ?\]))))
+  "Decomposed literal and word-boundary rules for the built-in symbol table.")
+
+(defconst ml/default-covered-regexps
+  '("~\\|\\\\\\(?:[,;\s]\\|\\(?:hs\\(?:pace\\|kip\\)\\|q?quad\\)\\>\\)"
+    "\\\\\\(?:newline\\>\\|\\\\\\)"
+    "\\\\\\$" "\\\\%" "\\\\#" "\\\\_" "&"
+    "\\\\\\(?:{\\|lbrace\\>\\)"
+    "\\\\\\(?:}\\|rbrace\\>\\)"
+    "\\\\|"
+    "\\\\\\(?:double\\[\\|lBrack\\>\\)"
+    "\\\\\\(?:double\\]\\|rBrack\\>\\)")
+  "Built-in non-accent regexps covered by `ml/default-extra-symbols'.")
+
+(defun ml/default-accent-segment ()
+  "Build a single combined search-plan segment for built-in `ml/accents'."
+  (let ((table (make-hash-table :test #'equal))
+        (specs `(("mathbb" . ,(lambda ()
+                                (let ((ch (char-after (match-beginning 2))))
+                                  (compose-chars ch '(cc cl -96 0) ch))))
+                 ("vec"    . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 60) ?→)))
+                 ("tilde"  . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 60) ?~)))
+                 ("~"      . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 60) ?~)))
+                 ("bar"    . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 60) ?-)))
+                 ("="      . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 60) ?-)))
+                 ("dot"    . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 60) ?・)))
+                 ("."      . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 60) ?・)))
+                 ("hat"    . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 45) ?^)))
+                 ("^"      . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 45) ?^)))
+                 ("acute"  . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 45) ?')))
+                 ("'"      . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 45) ?')))
+                 ("\""     . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 45) ?\")))
+                 ("H"      . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 45) ?\")))
+                 ("ddot"   . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 45) ?\")))
+                 ("grave"  . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 30) ?`)))
+                 ("`"      . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 30) ?`)))
+                 ("check"  . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 60) ?v)))
+                 ("breve"  . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 60) ?⌣)))
+                 ("r"      . ,(lambda () (compose-chars (char-after (match-beginning 2)) '(cc Bc 0 60) ?o)))))
+        names)
+    (dolist (spec specs)
+      (puthash (car spec) (cdr spec) table)
+      (push (car spec) names))
+    (list 'exact
+          (concat "\\\\" (regexp-opt (nreverse names) t) "{\\([^}]\\)}")
+          table)))
+
 (defun ml/build-default-symbol-plan ()
   "Build a compact search plan for the built-in symbol table.
-Unlike `ml/build-ordered-symbol-plan', this searches every negated
-symbol, then every unique exact command, before the remaining
-regexps.  The built-in rules render the same in this order."
-  (let ((counts (ml/exact-symbol-counts))
-        not-exacts not-regexps exacts regexps)
+Unlike `ml/build-ordered-symbol-plan', this batches negated
+commands, word-boundary commands, literal symbols, and built-in
+accents into compact combined segments.  The built-in rules
+render the same in this order."
+  (let ((not-table (make-hash-table :test #'equal))
+        (word-table (make-hash-table :test #'equal))
+        (lit-table (make-hash-table :test #'equal))
+        (accent-regexps (mapcar #'car ml/accents))
+        not-sources word-sources lit-sources regexps)
     (dolist (symbol ml/symbols)
-      (let ((source (ml/exact-symbol-source symbol)))
-        (cond ((ml/exact-symbol-source symbol ml/not-symbol-prefix)
-               (push symbol not-exacts))
-              ((string-prefix-p ml/not-symbol-prefix (car symbol))
-               (push (list 'regexp (car symbol) symbol) not-regexps))
-              ((and source (= 1 (gethash source counts)))
-               (push symbol exacts))
-              (t
-               (push (list 'regexp (car symbol) symbol) regexps)))))
-    `(,(ml/exact-symbol-segment (nreverse not-exacts) ml/not-symbol-prefix)
-      ,@(nreverse not-regexps)
-      ,(ml/exact-symbol-segment (nreverse exacts))
+      (let* ((rx (car symbol))
+             (not-cmds (ml/expand-command-sources symbol ml/not-symbol-prefix))
+             (word-cmds (unless not-cmds (ml/expand-command-sources symbol))))
+        (cond
+         (not-cmds
+          (let ((disp (ml/precompute-symbol-display symbol)))
+            (dolist (src not-cmds)
+              (unless (gethash src not-table)
+                (puthash src disp not-table)
+                (push src not-sources)))))
+         (word-cmds
+          (let ((disp (ml/precompute-symbol-display symbol)))
+            (dolist (src word-cmds)
+              (unless (gethash src word-table)
+                (puthash src disp word-table)
+                (push src word-sources)))))
+         ((or (member rx ml/default-covered-regexps)
+              (member rx accent-regexps))
+          nil)
+         (t
+          (push (list 'regexp rx (ml/precompute-symbol-display symbol)) regexps)))))
+    (dolist (pair (cdr (assq 'exact ml/default-extra-symbols)))
+      (unless (gethash (car pair) word-table)
+        (puthash (car pair) (cdr pair) word-table)
+        (push (car pair) word-sources)))
+    (dolist (pair (cdr (assq 'literal ml/default-extra-symbols)))
+      (unless (gethash (car pair) lit-table)
+        (puthash (car pair) (cdr pair) lit-table)
+        (push (car pair) lit-sources)))
+    `(,(list 'exact
+             (concat ml/not-symbol-prefix
+                     (regexp-opt (nreverse not-sources) t)
+                     "\\>")
+             not-table)
+      ,(list 'exact
+             (concat (regexp-opt (nreverse word-sources) t) "\\>")
+             word-table)
+      ,(list 'exact
+             (regexp-opt (nreverse lit-sources) t)
+             lit-table)
+      ,(ml/default-accent-segment)
       ,@(nreverse regexps))))
 
 (defun ml/build-symbol-plan ()
@@ -1184,7 +1376,9 @@ regexps.  The built-in rules render the same in this order."
   ml/symbol-plan-cache)
 
 (defun ml/apply-symbol (symbol)
-  "Create a pretty overlay for the current SYMBOL match."
+  "Create a pretty overlay for the current SYMBOL match.
+SYMBOL may be a precomputed display string, a zero-argument
+function returning a display string, or a `(REGEXP . EXPR)' rule."
   (let* ((beg (match-beginning 0))
          (end (match-end 0))
          (old-overlay
@@ -1193,8 +1387,11 @@ regexps.  The built-in rules render the same in this order."
           (and old-overlay (or (overlay-get old-overlay 'priority) 1)))
          (old-display (and old-overlay (overlay-get old-overlay 'display))))
     (unless (stringp old-display)
-      (let* ((expr (cdr symbol))
-             (display (if (stringp expr) expr (eval expr))))
+      (let ((display
+             (cond ((stringp symbol) symbol)
+                   ((functionp symbol) (funcall symbol))
+                   (t (let ((expr (cdr symbol)))
+                        (if (stringp expr) expr (eval expr)))))))
         (ml/make-pretty-overlay
          beg end
          'priority (when old-overlay (1+ priority-base))
