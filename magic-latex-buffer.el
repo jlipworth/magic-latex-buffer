@@ -103,6 +103,13 @@ character composition."
   :type 'boolean
   :group 'magic-latex-buffer)
 
+(defcustom magic-latex-block-lookback-limit 5000
+  "Maximum number of characters to scan backward for an enclosing block.
+When nil, scan backward without a character limit."
+  :type '(choice (integer :tag "Characters")
+                 (const :tag "Unlimited" nil))
+  :group 'magic-latex-buffer)
+
 ;; + vars, consts
 
 (defconst ml/syntax-table
@@ -273,18 +280,20 @@ BOUND, BACKWARD, and POINT-SAFE have the meanings documented by
                     (re-search-backward regex bound t)
                   (re-search-forward regex bound t)))
           (when found
-            (setq valid
-                  (save-match-data
-                    (save-excursion
-                      (goto-char (match-beginning 0))
-                      (and
-                       (not
-                        (and point-safe
-                             (< (point) ml/jit-point)
-                             (< ml/jit-point (match-end 0))))
-                       (ml/unescaped-p (point))
-                       (not
-                        (ml/skip-comments-and-verbs backward)))))))
+            (let ((beg (match-beginning 0)))
+              (setq valid
+                    (and
+                     (not
+                      (and point-safe
+                           (< beg ml/jit-point)
+                           (< ml/jit-point (match-end 0))))
+                     (ml/unescaped-p beg)
+                     (not
+                      (and (< beg (point-max))
+                           (memq (get-text-property beg 'face)
+                                 magic-latex-ignored-properties)
+                           (memq (get-text-property (1- beg) 'face)
+                                 magic-latex-ignored-properties)))))))
           (and found (not valid))))
     valid))
 
@@ -297,7 +306,43 @@ matching string."
    (or (ml/search-regexp-noerror regex bound backward point-safe)
        (signal 'search-failed (list regex)))))
 
-(defun ml/skip-blocks (n &optional exclusive backward brace-only)
+(defun ml/skip-blocks-1 (n &optional exclusive backward brace-only bound)
+  "Internal iterative implementation for `ml/skip-blocks'.
+Return `ok' on success, or `unmatched' / `unexpected' after
+restoring point on failure."
+  (let ((pos (point))
+        (regex (if brace-only
+                   "[{}]"
+                 "[][{}]\\|\\\\\\(?:begin\\|end\\)\\>"))
+        (open-delta (if backward -1 1))
+        (close-delta (if backward 1 -1))
+        status)
+    (save-match-data
+      (while (not status)
+        (if (not (ml/search-regexp-noerror regex bound backward))
+            (setq status 'unmatched)
+          (let* ((beg (match-beginning 0))
+                 (ch (char-after beg))
+                 (open (or (eq ch ?{)
+                           (eq ch ?\[)
+                           (and (eq ch ?\\)
+                                (eq (char-after (1+ beg)) ?b)))))
+            (setq n (+ n (if open open-delta close-delta)))
+            (cond ((< n 0)
+                   (setq status 'unexpected))
+                  ((= n 0)
+                   (when exclusive
+                     (goto-char (if backward (match-end 0) beg)))
+                   (setq status 'ok)))))))
+    (unless (eq status 'ok)
+      (goto-char pos))
+    status))
+
+(defun ml/skip-blocks-noerror (n &optional exclusive backward brace-only bound)
+  "Like `ml/skip-blocks', but return nil on failure instead of signaling."
+  (eq 'ok (ml/skip-blocks-1 n exclusive backward brace-only bound)))
+
+(defun ml/skip-blocks (n &optional exclusive backward brace-only bound)
   "Skip blocks forward until the point reaches n-level upwards.
 examples:
  [n=1]
@@ -306,32 +351,10 @@ examples:
  [n=0]
    inclusive (a b (|c d (e f) g) h) -> (a b (c d (e f)| g) h)
    exclusive (a b (|c d (e f) g) h) -> (a b (c d (e f|) g) h)"
-  (ml/safe-excursion
-   (save-match-data
-     (condition-case nil
-         (ml/search-regexp
-          (if brace-only
-              "\\({\\)\\|\\(}\\)"
-            "\\(\\\\begin\\>\\|{\\|\\[\\)\\|\\(\\\\end\\>\\|}\\|]\\)")
-          nil backward)
-       (error (error "unmatched blocks")))
-     (setq n (if backward
-                 (+ n
-                    (if (match-beginning 1) -1 0)
-                    (if (match-beginning 2) 1 0))
-               (+ n
-                  (if (match-beginning 1) 1 0)
-                  (if (match-beginning 2) -1 0))))
-     (cond ((< n 0)
-            (error "unexpected end-of-block"))
-           ((> n 0)
-            (ml/skip-blocks n exclusive backward brace-only))
-           (exclusive
-            (if backward
-                (goto-char (match-end 0))
-              (goto-char (match-beginning 0))))
-           (t
-            t)))))
+  (pcase (ml/skip-blocks-1 n exclusive backward brace-only bound)
+    ('ok (if exclusive (point) t))
+    ('unexpected (error "unexpected end-of-block"))
+    (_ (error "unmatched blocks"))))
 
 (defun ml/read-args (&optional option args)
   "Look forward something like \"[OPT]{ARG0}...{ARGn}}\" and
@@ -556,15 +579,29 @@ will be K-th ARG if succeeded."
                           "\\>")
                   nil nil))
         (color (ml/block-matcher "\\\\color" nil 1)))
-    `((,command . (cdr (assoc (buffer-substring-no-properties
-                               (1+ (match-beginning 0)) (match-end 0))
-                              ml/block-faces)))
-      (,color . (cdr (assoc (match-string 2) ml/block-colors)))))
+    `((,command . ,(lambda ()
+                     (cdr (assoc (buffer-substring-no-properties
+                                  (1+ (match-beginning 0)) (match-end 0))
+                                 ml/block-faces))))
+      (,color . ,(lambda ()
+                   (cdr (assoc (match-string 2) ml/block-colors))))))
   "An alist of (MATCHER . FACE). MATCHER is a function that takes
 an argument, limit of the search, and does a forward search like
 `search-forward-regexp' then sets match-data as needed. FACE is
-*a sexp* which evaluates to a face. (match-string 1) will be
-propertized with the face.")
+either a zero-argument function or a sexp which evaluates to a
+face. (match-string 1) will be propertized with the face.")
+
+(defun ml/goto-enclosing-block-start (beg)
+  "Move point to the start of the local block enclosing BEG, or BEG.
+Stops at `magic-latex-block-lookback-limit' characters before BEG
+and does not back up to \\begin{document} or the start of buffer."
+  (goto-char beg)
+  (let ((bound (when magic-latex-block-lookback-limit
+                 (max (point-min) (- beg magic-latex-block-lookback-limit)))))
+    (when (ml/skip-blocks-noerror 1 nil t nil bound)
+      (when (looking-at-p "\\\\begin[ \t]*{document}")
+        (goto-char beg))))
+  (point))
 
 (defun ml/make-block-overlay (command-beg command-end content-beg content-end &rest props)
   "Make a pair of overlays, a content overlay and a command
@@ -588,18 +625,20 @@ BEG END."
       (delete-overlay (overlay-get ov 'partner))
       (delete-overlay ov))))
 
-(defun ml/jit-block-highlighter (_ end)
+(defun ml/jit-block-highlighter (beg end)
   (when magic-latex-enable-block-highlight
-    (condition-case nil
-        (progn (ml/skip-blocks 1 nil t) (point))
-      (error (goto-char 1)))
-    (ml/remove-block-overlays (point) end)
-    (dolist (command ml/block-commands)
-      (save-excursion
-        (while (funcall (car command) end)
-          (ml/make-block-overlay (match-beginning 0) (match-end 0)
-                                 (match-beginning 1) (match-end 1)
-                                 'face (eval (cdr command))))))))
+    (save-excursion
+      (ml/goto-enclosing-block-start beg)
+      (ml/remove-block-overlays (point) end)
+      (dolist (command ml/block-commands)
+        (save-excursion
+          (let ((face-spec (cdr command)))
+            (while (funcall (car command) end)
+              (ml/make-block-overlay (match-beginning 0) (match-end 0)
+                                     (match-beginning 1) (match-end 1)
+                                     'face (if (functionp face-spec)
+                                               (funcall face-spec)
+                                             (eval face-spec))))))))))
 
 ;; + block aligner
 
@@ -628,13 +667,13 @@ overlay(s)."
             ovs)
         (goto-char content-beg)
         (forward-line 1)
-        (while (<= (point-at-eol) content-end)
-          (cond ((ignore-errors
-                   (ml/search-regexp "{\\|\\\\begin\\_>" (min content-end (point-at-eol))))
-                 (let* ((block-end (condition-case nil
-                                       (save-excursion (ml/skip-blocks 1) (point))
-                                     (error (point-max))))
-                        (bols (list (point-at-bol)))
+        (while (<= (line-end-position) content-end)
+          (cond ((ml/search-regexp-noerror "{\\|\\\\begin\\_>" (min content-end (line-end-position)))
+                 (let* ((block-end (save-excursion
+                                     (if (ml/skip-blocks-noerror 1)
+                                         (point)
+                                       (point-max))))
+                        (bols (list (line-beginning-position)))
                         (width (ml/column-at-eol))
                         (indentation (ml/column-at-indentation)))
                    (while (progn
@@ -676,18 +715,17 @@ between BEG and END."
       (mapc 'delete-overlay (overlay-get ov 'partners))
       (delete-overlay ov))))
 
-(defun ml/jit-block-aligner (_ end)
+(defun ml/jit-block-aligner (beg end)
   (when magic-latex-enable-block-align
-    (condition-case nil
-        (progn (ml/skip-blocks 1 nil t) (point))
-      (error (goto-char 1)))
-    (ml/remove-align-overlays (point) end)
-    (dolist (command ml/align-commands)
-      (save-excursion
-        (while (funcall (car command) end)
-          (ml/make-align-overlay (match-beginning 0) (match-end 0)
-                                 (match-beginning 1) (match-end 1)
-                                 (cdr command)))))))
+    (save-excursion
+      (ml/goto-enclosing-block-start beg)
+      (ml/remove-align-overlays (point) end)
+      (dolist (command ml/align-commands)
+        (save-excursion
+          (while (funcall (car command) end)
+            (ml/make-align-overlay (match-beginning 0) (match-end 0)
+                                   (match-beginning 1) (match-end 1)
+                                   (cdr command))))))))
 
 ;; + pretty symbol/suscript
 

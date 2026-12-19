@@ -122,6 +122,118 @@
     (should (= (point) (point-max)))
     (should (equal '(1 1) (match-data t)))))
 
+(ert-deftest ml-test/skip-blocks-handles-many-siblings-and-errors ()
+  (with-temp-buffer
+    (insert "\\begin{document}\n")
+    (let ((doc-start (point-min)))
+      (dotimes (_ 2000)
+        (insert "{x} "))
+      (let ((tail (point)))
+        (insert "\n\\end{document}\n")
+        ;; Forward across >2000 sibling blocks without exceeding eval depth.
+        (goto-char (1+ doc-start))
+        (should (ml/skip-blocks 1 t))
+        (should (looking-at-p "\\\\end{document}"))
+        ;; Backward across >2000 sibling blocks back to \begin{document}.
+        (goto-char tail)
+        (should (ml/skip-blocks 1 nil t))
+        (should (= (point) doc-start))
+        ;; Bound stops the backward scan and restores point.
+        (goto-char tail)
+        (should-not (ml/skip-blocks-noerror 1 nil t nil (- tail 100)))
+        (should (= (point) tail))
+        ;; Unmatched and unexpected errors preserve point.
+        (goto-char tail)
+        (should-error (ml/skip-blocks 1 nil t nil (- tail 100)))
+        (should (= (point) tail)))))
+  (with-temp-buffer
+    (insert "}")
+    (goto-char (point-min))
+    (should-not (ml/skip-blocks-noerror 0))
+    (should (= (point) (point-min)))
+    (let ((err (should-error (ml/skip-blocks 0))))
+      (should (equal "unexpected end-of-block" (error-message-string err))))
+    (should (= (point) (point-min)))))
+
+(ert-deftest ml-test/jit-block-highlighter-stays-local-at-top-level ()
+  (with-temp-buffer
+    (insert "\\begin{document}\n")
+    (let ((early-beg (point)))
+      (insert "{\\large early}\n")
+      (let ((early-end (point)))
+        ;; Nearby top-level chunk (within lookback of \begin{document})
+        (let ((near-beg (point)))
+          (insert "{\\bfseries near}\n")
+          (let ((near-end (point)))
+            (dotimes (_ 300)
+              (insert "Plain paragraph text with {braces} and more words.\n"))
+            (let ((late-beg (point)))
+              (insert "{\\color{blue} late}\n")
+              (let ((late-end (point)))
+                (insert "{\\large line1\n")
+                (let ((inside-beg (point)))
+                  (insert "line2\n")
+                  (let ((inside-end (point)))
+                    (insert "line3}\n\\end{document}\n")
+                    (latex-mode)
+                    (font-lock-mode 1)
+                    (magic-latex-buffer 1)
+                    (font-lock-ensure)
+                    (remove-overlays)
+                    (let ((ml/jit-point (point-max)))
+                      ;; Highlight only the early block first.
+                      (ml/jit-block-highlighter early-beg early-end)
+                      (let ((early-ov (ml/overlay-at (+ early-beg 1) 'category 'ml/ov-block)))
+                        (should early-ov)
+                        ;; Highlighting a nearby top-level chunk does not back up
+                        ;; to \begin{document} or delete early-ov.
+                        (ml/jit-block-highlighter near-beg near-end)
+                        (should (overlay-buffer early-ov))
+                        (should (ml/overlay-at (+ near-beg 1) 'category 'ml/ov-block))
+                        ;; Highlighting a far top-level chunk near EOF preserves early-ov.
+                        (ml/jit-block-highlighter late-beg late-end)
+                        (should (overlay-buffer early-ov))
+                        (should (ml/overlay-at (+ late-beg 1) 'category 'ml/ov-block))
+                        ;; Highlighting inside a local block DOES back up to its opener.
+                        (ml/jit-block-highlighter inside-beg inside-end)
+                        (should (eq 'ml/large (get-char-property inside-beg 'face)))))))))))))))
+
+(ert-deftest ml-test/jit-block-aligner-stays-local-at-top-level ()
+  (with-temp-buffer
+    (insert "\\begin{document}\n")
+    (let ((early-beg (point)))
+      (insert "\\begin{center}\nearly line\n\\end{center}\n")
+      (let ((early-end (point)))
+        (dotimes (_ 300)
+          (insert "Plain paragraph text with {braces} and more words.\n"))
+        (let ((late-beg (point)))
+          (insert "Top level line near EOF.\n")
+          (let ((late-end (point)))
+            (insert "\\begin{center}\n")
+            (let ((inside-beg (point)))
+              (insert "centered line\n")
+              (let ((inside-end (point)))
+                (insert "\\end{center}\n\\end{document}\n")
+                (latex-mode)
+                (font-lock-mode 1)
+                (magic-latex-buffer 1)
+                (font-lock-ensure)
+                (remove-overlays)
+                (let ((ml/jit-point (point-max)))
+                  (ml/jit-block-aligner early-beg early-end)
+                  (let ((early-ov (ml/overlay-at early-beg 'category 'ml/ov-align)))
+                    (should early-ov)
+                    ;; Top-level chunk near EOF must not wipe earlier align overlay.
+                    (ml/jit-block-aligner late-beg late-end)
+                    (should (overlay-buffer early-ov))
+                    ;; Inside a local center block backs up to \begin{center}.
+                    (ml/jit-block-aligner inside-beg inside-end)
+                    (should (cl-some
+                             (lambda (ov)
+                               (eq (overlay-get ov 'category)
+                                   'ml/ov-align-alignment))
+                             (overlays-in inside-beg inside-end)))))))))))))
+
 (defconst ml-test/root
   (file-name-directory
    (directory-file-name
