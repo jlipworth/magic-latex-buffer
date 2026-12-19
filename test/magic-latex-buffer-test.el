@@ -594,4 +594,59 @@
         (should-error (ml/search-suscript nil (point-max)))
         (should (= pos (point)))))))
 
+(ert-deftest ml-test/minor-mode-strips-and-restores-font-latex-extend-hooks ()
+  (with-temp-buffer
+    (insert "\\begin{document}\n$\\alpha'$\n\\end{document}\n")
+    (latex-mode)
+    (let ((custom-fn (lambda () nil)))
+      (setq-local font-lock-extend-region-functions
+                  (list 'font-lock-extend-region-wholelines
+                        'font-lock-extend-region-multiline
+                        'font-latex-extend-region-backwards-math
+                        'font-latex-extend-region-backwards-quotation
+                        custom-fn))
+      (magic-latex-buffer 1)
+      ;; AUCTeX extend-region hooks are removed while built-in and custom hooks stay.
+      (should (equal (list 'font-lock-extend-region-wholelines
+                           'font-lock-extend-region-multiline
+                           custom-fn)
+                     font-lock-extend-region-functions))
+      ;; Re-enabling while active does not clobber the saved value.
+      (magic-latex-buffer 1)
+      (magic-latex-buffer -1)
+      (should (equal (list 'font-lock-extend-region-wholelines
+                           'font-lock-extend-region-multiline
+                           'font-latex-extend-region-backwards-math
+                           'font-latex-extend-region-backwards-quotation
+                           custom-fn)
+                     font-lock-extend-region-functions)))))
+
+(ert-deftest ml-test/minor-mode-syntax-table-auctex-and-restore ()
+  ;; Built-in latex-mode keeps ml/syntax-table ($ as string quote) and restores prior table.
+  (with-temp-buffer
+    (insert "$x + \\alpha'$\n")
+    (latex-mode)
+    (let ((orig (syntax-table)))
+      (magic-latex-buffer 1)
+      (should (eq (syntax-table) ml/syntax-table))
+      (should (eq ?\" (char-syntax ?$)))
+      (should (eq ?. (char-syntax ?\')))
+      (magic-latex-buffer -1)
+      (should (eq orig (syntax-table)))))
+  ;; AUCTeX-style syntactic face function keeps $ as math delimiter, sets ' as punctuation,
+  ;; and restores the buffer's original syntax table on disable.
+  (with-temp-buffer
+    (insert "$x + \\alpha'$\n")
+    (latex-mode)
+    (let ((auctex-st (copy-syntax-table tex-mode-syntax-table)))
+      (modify-syntax-entry ?$ "$" auctex-st)
+      (set-syntax-table auctex-st)
+      (setq-local font-lock-syntactic-face-function 'font-latex-syntactic-face-function)
+      (magic-latex-buffer 1)
+      (should (eq ?$ (char-syntax ?$)))
+      (should (eq ?. (char-syntax ?\')))
+      (should-not (nth 3 (syntax-ppss 3)))
+      (magic-latex-buffer -1)
+      (should (eq auctex-st (syntax-table))))))
+
 ;;; magic-latex-buffer-test.el ends here

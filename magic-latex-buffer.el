@@ -1300,6 +1300,28 @@ the command name."
     (when (and ov magic-latex-enable-minibuffer-echo)
       (message (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))))))
 
+(defvar-local ml/saved-syntax-table nil
+  "Buffer syntax table before `magic-latex-buffer' was enabled.")
+
+(defvar-local ml/saved-extend-region-functions nil
+  "Saved `(LOCAL-P . VALUE)' of `font-lock-extend-region-functions'.")
+
+(defun ml/font-latex-extend-region-p (fn)
+  "Return non-nil when FN is an AUCTeX `font-latex-extend-region-*' hook."
+  (and (symbolp fn)
+       (string-prefix-p "font-latex-extend-region-" (symbol-name fn))))
+
+(defun ml/select-syntax-table ()
+  "Return the syntax table to use for `magic-latex-buffer' in this buffer.
+In AUCTeX buffers using `font-latex-syntactic-face-function', keep `$'
+as a math delimiter so `LaTeX-verbatim-p' does not treat inline math as
+verbatim; only treat apostrophe as punctuation for symbol boundaries."
+  (if (eq font-lock-syntactic-face-function 'font-latex-syntactic-face-function)
+      (let ((st (copy-syntax-table (syntax-table))))
+        (modify-syntax-entry ?\' "." st)
+        st)
+    ml/syntax-table))
+
 ;;;###autoload
 (define-minor-mode magic-latex-buffer
   "Minor mode that highlights latex document magically."
@@ -1311,8 +1333,19 @@ the command name."
         (add-hook 'post-command-hook 'ml/post-command-function nil t)
         (jit-lock-mode 1)
         (setq-local font-lock-multiline t)
-        (set-syntax-table ml/syntax-table)
+        (unless ml/saved-syntax-table
+          (setq ml/saved-syntax-table (syntax-table)))
+        (set-syntax-table (ml/select-syntax-table))
         (font-lock-add-keywords nil ml/keywords 'set)
+        (when (cl-some #'ml/font-latex-extend-region-p
+                       font-lock-extend-region-functions)
+          (unless ml/saved-extend-region-functions
+            (setq ml/saved-extend-region-functions
+                  (cons (local-variable-p 'font-lock-extend-region-functions)
+                        (copy-sequence font-lock-extend-region-functions))))
+          (setq-local font-lock-extend-region-functions
+                      (cl-remove-if #'ml/font-latex-extend-region-p
+                                    font-lock-extend-region-functions)))
         (jit-lock-register 'ml/jit-prettifier)
         (jit-lock-register 'ml/jit-block-highlighter)
         (jit-lock-register 'ml/jit-block-aligner)
@@ -1326,7 +1359,14 @@ the command name."
                          "{\\(" iimage-mode-image-filename-regex "\\)}") . 1)))
         (when magic-latex-enable-inline-image (iimage-mode 1)))
     (remove-hook 'post-command-hook 'ml/post-command-function t)
-    (set-syntax-table tex-mode-syntax-table)
+    (set-syntax-table (or ml/saved-syntax-table tex-mode-syntax-table))
+    (setq ml/saved-syntax-table nil)
+    (when ml/saved-extend-region-functions
+      (if (car ml/saved-extend-region-functions)
+          (setq-local font-lock-extend-region-functions
+                      (cdr ml/saved-extend-region-functions))
+        (kill-local-variable 'font-lock-extend-region-functions))
+      (setq ml/saved-extend-region-functions nil))
     (jit-lock-unregister 'ml/jit-prettifier)
     (jit-lock-unregister 'ml/jit-block-highlighter)
     (jit-lock-unregister 'ml/jit-block-aligner)
