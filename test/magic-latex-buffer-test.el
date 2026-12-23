@@ -680,4 +680,83 @@
                  (lambda (&rest _) (error "should not be called"))))
         (should-not (ml/post-command-function))))))
 
+(ert-deftest ml-test/minor-mode-strips-and-restores-font-latex-extend-hooks ()
+  (with-temp-buffer
+    (insert "\\begin{document}\n$\\alpha'$\n\\end{document}\n")
+    (latex-mode)
+    (font-lock-mode 1)
+    (let ((custom-1 (lambda () nil))
+          (custom-2 (lambda () nil)))
+      (setq-local font-lock-extend-region-functions
+                  (list 'font-lock-extend-region-wholelines
+                        'font-lock-extend-region-multiline
+                        'font-latex-extend-region-backwards-command-with-args
+                        'font-latex-extend-region-backwards-command-in-braces
+                        'font-latex-extend-region-backwards-quotation
+                        'font-latex-extend-region-backwards-math
+                        custom-1))
+      (magic-latex-buffer 1)
+      ;; Only the unused math extend-region hook is removed; multiline command/quote hooks stay.
+      (should-not (memq 'font-latex-extend-region-backwards-math
+                        font-lock-extend-region-functions))
+      (should (memq 'font-latex-extend-region-backwards-command-with-args
+                    font-lock-extend-region-functions))
+      (should (memq 'font-latex-extend-region-backwards-command-in-braces
+                    font-lock-extend-region-functions))
+      (should (memq 'font-latex-extend-region-backwards-quotation
+                    font-lock-extend-region-functions))
+      ;; Intervening hook edits while active are preserved on disable.
+      (remove-hook 'font-lock-extend-region-functions custom-1 t)
+      (add-hook 'font-lock-extend-region-functions custom-2 t t)
+      (magic-latex-buffer 1)
+      (magic-latex-buffer -1)
+      (should (memq 'font-latex-extend-region-backwards-math
+                    font-lock-extend-region-functions))
+      (should-not (memq custom-1 font-lock-extend-region-functions))
+      (should (memq custom-2 font-lock-extend-region-functions))))
+  ;; Inherited (non-local) hook list is not made buffer-local on enable/disable.
+  (let ((font-lock-extend-region-functions
+         '(font-lock-extend-region-wholelines
+           font-lock-extend-region-multiline
+           font-latex-extend-region-backwards-math)))
+    (with-temp-buffer
+      (insert "\\begin{document}\n$x$\n\\end{document}\n")
+      (latex-mode)
+      (kill-local-variable 'font-lock-extend-region-functions)
+      (should-not (local-variable-p 'font-lock-extend-region-functions))
+      (magic-latex-buffer 1)
+      (should-not (local-variable-p 'font-lock-extend-region-functions))
+      (magic-latex-buffer -1)
+      (should-not (local-variable-p 'font-lock-extend-region-functions)))))
+
+(ert-deftest ml-test/minor-mode-syntax-table-auctex-and-restore ()
+  ;; Built-in latex-mode keeps ml/syntax-table ($ as string quote) and restores prior table.
+  (with-temp-buffer
+    (insert "$x + \\alpha'$\n")
+    (latex-mode)
+    (let ((orig (syntax-table)))
+      (magic-latex-buffer 1)
+      (should (eq (syntax-table) ml/syntax-table))
+      (should (eq ?\" (char-syntax ?$)))
+      (should (eq ?. (char-syntax ?\')))
+      (magic-latex-buffer -1)
+      (should (eq orig (syntax-table)))))
+  ;; AUCTeX-style syntactic face function keeps $ as math delimiter, sets ' as punctuation,
+  ;; restores the buffer's original syntax table on disable, and repeated disable is idempotent.
+  (with-temp-buffer
+    (insert "$x + \\alpha'$\n")
+    (latex-mode)
+    (let ((auctex-st (copy-syntax-table tex-mode-syntax-table)))
+      (modify-syntax-entry ?$ "$" auctex-st)
+      (set-syntax-table auctex-st)
+      (setq-local font-lock-syntactic-face-function 'font-latex-syntactic-face-function)
+      (magic-latex-buffer 1)
+      (should (eq ?$ (char-syntax ?$)))
+      (should (eq ?. (char-syntax ?\')))
+      (should-not (nth 3 (syntax-ppss 3)))
+      (magic-latex-buffer -1)
+      (should (eq auctex-st (syntax-table)))
+      (magic-latex-buffer -1)
+      (should (eq auctex-st (syntax-table))))))
+
 ;;; magic-latex-buffer-test.el ends here

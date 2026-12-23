@@ -1390,6 +1390,27 @@ the command name."
         (message "%s" (buffer-substring-no-properties
                        (overlay-start ov) (overlay-end ov)))))))
 
+(defvar-local ml/saved-syntax-table nil
+  "Buffer syntax table before `magic-latex-buffer' was enabled.")
+
+(defvar-local ml/removed-extend-region-functions nil
+  "AUCTeX `font-lock-extend-region-functions' removed while active.")
+
+(defconst ml/redundant-extend-region-functions
+  '(font-latex-extend-region-backwards-math)
+  "AUCTeX extend-region hooks unused by `ml/keywords'.")
+
+(defun ml/select-syntax-table ()
+  "Return the syntax table to use for `magic-latex-buffer' in this buffer.
+In AUCTeX buffers using `font-latex-syntactic-face-function', keep `$'
+as a math delimiter so `LaTeX-verbatim-p' does not treat inline math as
+verbatim; only treat apostrophe as punctuation for symbol boundaries."
+  (if (eq font-lock-syntactic-face-function 'font-latex-syntactic-face-function)
+      (let ((st (copy-syntax-table (syntax-table))))
+        (modify-syntax-entry ?\' "." st)
+        st)
+    ml/syntax-table))
+
 ;;;###autoload
 (define-minor-mode magic-latex-buffer
   "Minor mode that highlights latex document magically."
@@ -1401,8 +1422,16 @@ the command name."
         (add-hook 'post-command-hook 'ml/post-command-function nil t)
         (jit-lock-mode 1)
         (setq-local font-lock-multiline t)
-        (set-syntax-table ml/syntax-table)
+        (unless ml/saved-syntax-table
+          (setq ml/saved-syntax-table (syntax-table)))
+        (set-syntax-table (ml/select-syntax-table))
         (font-lock-add-keywords nil ml/keywords 'set)
+        (when (local-variable-p 'font-lock-extend-region-functions)
+          (dolist (fn ml/redundant-extend-region-functions)
+            (when (memq fn font-lock-extend-region-functions)
+              (remove-hook 'font-lock-extend-region-functions fn t)
+              (unless (memq fn ml/removed-extend-region-functions)
+                (push fn ml/removed-extend-region-functions)))))
         (jit-lock-register 'ml/jit-prettifier)
         (jit-lock-register 'ml/jit-block-highlighter)
         (jit-lock-register 'ml/jit-block-aligner)
@@ -1416,7 +1445,9 @@ the command name."
                          "{\\(" iimage-mode-image-filename-regex "\\)}") . 1)))
         (when magic-latex-enable-inline-image (iimage-mode 1)))
     (remove-hook 'post-command-hook 'ml/post-command-function t)
-    (set-syntax-table tex-mode-syntax-table)
+    (when ml/saved-syntax-table
+      (set-syntax-table ml/saved-syntax-table)
+      (setq ml/saved-syntax-table nil))
     (jit-lock-unregister 'ml/jit-prettifier)
     (jit-lock-unregister 'ml/jit-block-highlighter)
     (jit-lock-unregister 'ml/jit-block-aligner)
@@ -1424,7 +1455,17 @@ the command name."
     (ml/remove-block-overlays (point-min) (point-max))
     (ml/remove-pretty-overlays (point-min) (point-max))
     (ml/remove-align-overlays (point-min) (point-max))
-    (font-lock-refresh-defaults)
+    (let ((had-local-extend (local-variable-p 'font-lock-extend-region-functions))
+          (saved-extend (and (local-variable-p 'font-lock-extend-region-functions)
+                             (copy-sequence font-lock-extend-region-functions))))
+      (font-lock-refresh-defaults)
+      (if had-local-extend
+          (setq-local font-lock-extend-region-functions saved-extend)
+        (kill-local-variable 'font-lock-extend-region-functions)))
+    (when ml/removed-extend-region-functions
+      (dolist (fn (nreverse ml/removed-extend-region-functions))
+        (add-hook 'font-lock-extend-region-functions fn t t))
+      (setq ml/removed-extend-region-functions nil))
     (iimage-mode -1)))
 
 ;; + provide
