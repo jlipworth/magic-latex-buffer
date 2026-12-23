@@ -153,6 +153,276 @@
                (propertize
                 (eval (cdr symbol)) 'display old-display)))))))))
 
+(ert-deftest ml-test/skip-blocks-handles-many-siblings-and-errors ()
+  (with-temp-buffer
+    (insert "\\begin{document}\n")
+    (let ((doc-start (point-min)))
+      (dotimes (_ 2000)
+        (insert "{x} "))
+      (let ((tail (point)))
+        (insert "\n\\end{document}\n")
+        ;; Forward across >2000 sibling blocks without exceeding eval depth.
+        (goto-char (1+ doc-start))
+        (should (ml/skip-blocks 1 t))
+        (should (looking-at-p "\\\\end{document}"))
+        ;; Backward across >2000 sibling blocks back to \begin{document}.
+        (goto-char tail)
+        (should (ml/skip-blocks 1 nil t))
+        (should (= (point) doc-start))
+        ;; Bound stops the backward scan and restores point.
+        (goto-char tail)
+        (should-not (ml/skip-blocks-noerror 1 nil t nil (- tail 100)))
+        (should (= (point) tail))
+        ;; Unmatched and unexpected errors preserve point.
+        (goto-char tail)
+        (should-error (ml/skip-blocks 1 nil t nil (- tail 100)))
+        (should (= (point) tail)))))
+  (with-temp-buffer
+    (insert "}")
+    (goto-char (point-min))
+    (should-not (ml/skip-blocks-noerror 0))
+    (should (= (point) (point-min)))
+    (let ((err (should-error (ml/skip-blocks 0))))
+      (should (equal "unexpected end-of-block" (error-message-string err))))
+    (should (= (point) (point-min)))))
+
+(ert-deftest ml-test/jit-block-highlighter-stays-local-at-top-level ()
+  (with-temp-buffer
+    (insert "\\begin{document}\n")
+    (let ((early-beg (point)))
+      (insert "{\\large early}\n")
+      (let ((early-end (point)))
+        (dotimes (_ 300)
+          (insert "Plain paragraph text with {braces} and more words.\n"))
+        (let ((late-beg (point)))
+          (insert "{\\color{blue} late}\n")
+          (let ((late-end (point)))
+            (insert "{\\large line1\n")
+            (let ((inside-beg (point)))
+              (insert "line2\n")
+              (let ((inside-end (point)))
+                (insert "line3}\n\\end{document}\n")
+                (latex-mode)
+                (font-lock-mode 1)
+                (magic-latex-buffer 1)
+                (font-lock-ensure)
+                (remove-overlays)
+                (let ((ml/jit-point (point-max)))
+                  ;; Highlight only the early block first.
+                  (ml/jit-block-highlighter early-beg early-end)
+                  (let ((early-ov (ml/overlay-at (+ early-beg 1) 'category 'ml/ov-block)))
+                    (should early-ov)
+                    ;; Highlighting a far top-level chunk near EOF preserves early-ov.
+                    (ml/jit-block-highlighter late-beg late-end)
+                    (should (overlay-buffer early-ov))
+                    (should (ml/overlay-at (+ late-beg 1) 'category 'ml/ov-block))
+                    ;; Highlighting inside a local block DOES back up to its opener.
+                    (ml/jit-block-highlighter inside-beg inside-end)
+                    (should (eq 'ml/large (get-char-property inside-beg 'face))))))))))))
+  ;; Top-level declaration right after \begin{document} is picked up within lookback.
+  (with-temp-buffer
+    (insert "\\begin{document}\n\\large\n")
+    (let ((hello-beg (point)))
+      (insert "hello\n")
+      (let ((hello-end (point)))
+        (insert "\\end{document}\n")
+        (latex-mode)
+        (font-lock-mode 1)
+        (magic-latex-buffer 1)
+        (font-lock-ensure)
+        (remove-overlays)
+        (let ((ml/jit-point (point-max)))
+          (ml/jit-block-highlighter hello-beg hello-end)
+          (should (eq 'ml/large (get-char-property hello-beg 'face)))))))
+  ;; Inserting a closing brace >5000 chars into an already-highlighted block
+  ;; refreshes the enclosing overlay and removes the stale face after the brace.
+  (with-temp-buffer
+    (insert "{\\large\n")
+    (dotimes (_ 200)
+      (insert "Long text inside an already highlighted large block.\n"))
+    (let ((split-pos (point)))
+      (insert "after split text\n}\n")
+      (latex-mode)
+      (font-lock-mode 1)
+      (magic-latex-buffer 1)
+      (font-lock-ensure)
+      (remove-overlays)
+      (let ((ml/jit-point (point-max)))
+        (ml/jit-block-highlighter (point-min) (point-max))
+        (should (eq 'ml/large (get-char-property (+ split-pos 2) 'face)))
+        (goto-char split-pos)
+        (insert "}\n")
+        (ml/jit-block-highlighter (- split-pos 10) (+ split-pos 20))
+        (should-not (eq 'ml/large (get-char-property (+ split-pos 3) 'face))))))
+  ;; Bare declaration right above target works even when \begin{document} is >5000 chars away,
+  ;; and in standalone fragments without \begin{document}.
+  (dolist (with-doc '(t nil))
+    (with-temp-buffer
+      (when with-doc
+        (insert "\\begin{document}\n")
+        (dotimes (_ 120)
+          (insert "Filler text line with {balanced} braces to exceed lookback.\n")))
+      (insert "\\large\n")
+      (let ((hello-beg (point)))
+        (insert "hello\n")
+        (let ((hello-end (point)))
+          (when with-doc (insert "\\end{document}\n"))
+          (latex-mode)
+          (font-lock-mode 1)
+          (magic-latex-buffer 1)
+          (font-lock-ensure)
+          (remove-overlays)
+          (let ((ml/jit-point (point-max)))
+            (ml/jit-block-highlighter hello-beg hello-end)
+            (should (eq 'ml/large (get-char-property hello-beg 'face)))))))))
+
+(ert-deftest ml-test/jit-block-aligner-stays-local-at-top-level ()
+  (with-temp-buffer
+    (insert "\\begin{document}\n")
+    (let ((early-beg (point)))
+      (insert "\\begin{center}\nearly line\n\\end{center}\n")
+      (let ((early-end (point)))
+        (dotimes (_ 300)
+          (insert "Plain paragraph text with {braces} and more words.\n"))
+        (let ((late-beg (point)))
+          (insert "Top level line near EOF.\n")
+          (let ((late-end (point)))
+            (insert "\\begin{center}\n")
+            (let ((inside-beg (point)))
+              (insert "centered line\n")
+              (let ((inside-end (point)))
+                (insert "\\end{center}\n\\end{document}\n")
+                (latex-mode)
+                (font-lock-mode 1)
+                (magic-latex-buffer 1)
+                (font-lock-ensure)
+                (remove-overlays)
+                (let ((ml/jit-point (point-max)))
+                  (ml/jit-block-aligner early-beg early-end)
+                  (let ((early-ov (ml/overlay-at early-beg 'category 'ml/ov-align)))
+                    (should early-ov)
+                    ;; Top-level chunk near EOF must not wipe earlier align overlay.
+                    (ml/jit-block-aligner late-beg late-end)
+                    (should (overlay-buffer early-ov))
+                    ;; Inside a local center block backs up to \begin{center}.
+                    (ml/jit-block-aligner inside-beg inside-end)
+                    (should (cl-some
+                             (lambda (ov)
+                               (eq (overlay-get ov 'category)
+                                   'ml/ov-align-alignment))
+                             (overlays-in inside-beg inside-end))))))))))))
+  ;; Inserting \end{center} >5000 chars into an already-aligned environment
+  ;; removes stale alignment overlays after the new \end{center}.
+  (with-temp-buffer
+    (insert "\\begin{center}\n")
+    (dotimes (_ 200)
+      (insert "Long centered paragraph line inside center environment.\n"))
+    (let ((split-pos (point)))
+      (insert "trailing line\n\\end{center}\n")
+      (latex-mode)
+      (font-lock-mode 1)
+      (magic-latex-buffer 1)
+      (font-lock-ensure)
+      (remove-overlays)
+      (let ((ml/jit-point (point-max)))
+        (ml/jit-block-aligner (point-min) (point-max))
+        (should (cl-some (lambda (ov)
+                           (eq (overlay-get ov 'category) 'ml/ov-align-alignment))
+                         (overlays-in split-pos (+ split-pos 10))))
+        (goto-char split-pos)
+        (insert "\\end{center}\n")
+        (let ((after-end (point)))
+          (ml/jit-block-aligner (- split-pos 10) (+ after-end 15))
+          (should-not (cl-some (lambda (ov)
+                                 (eq (overlay-get ov 'category) 'ml/ov-align-alignment))
+                               (overlays-in after-end (+ after-end 10))))))))
+  ;; Appending a line immediately before \end{center} (>5000 chars after opener)
+  ;; aligns the new line, and deleting \end{center} extends alignment to trailing lines.
+  (with-temp-buffer
+    (insert "\\begin{center}\n")
+    (dotimes (_ 200)
+      (insert "Long centered paragraph line inside center environment.\n"))
+    (let ((end-env-pos (point)))
+      (insert "\\end{center}\nafter end line\n")
+      (latex-mode)
+      (font-lock-mode 1)
+      (magic-latex-buffer 1)
+      (font-lock-ensure)
+      (remove-overlays)
+      (let ((ml/jit-point (point-max)))
+        (ml/jit-block-aligner (point-min) (point-max))
+        ;; Insert new line immediately before \end{center} and fontify only the new line.
+        (goto-char end-env-pos)
+        (insert "new line\n")
+        (ml/jit-block-aligner end-env-pos (+ end-env-pos 9))
+        (should (cl-some (lambda (ov)
+                           (eq (overlay-get ov 'category) 'ml/ov-align-alignment))
+                         (overlays-in end-env-pos (+ end-env-pos 1))))
+        ;; Delete \end{center} and fontify around the deletion.
+        (let ((del-pos (+ end-env-pos 9)))
+          (delete-region del-pos (+ del-pos (length "\\end{center}\n")))
+          (ml/jit-block-aligner del-pos (+ del-pos 14))
+          (should (cl-some (lambda (ov)
+                             (eq (overlay-get ov 'category) 'ml/ov-align-alignment))
+                           (overlays-in del-pos (+ del-pos 1))))))))
+  ;; Refreshing an outer center alignment must preserve nested flushright
+  ;; alignments both before and after the edited region.
+  (with-temp-buffer
+    (insert "\\begin{center}\n\\begin{flushright}\n")
+    (let ((right-before (point)))
+      (insert "right before\n\\end{flushright}\n{multi\n")
+      (let ((group-line2 (point)))
+        (insert "line}\n\\begin{flushright}\n")
+        (let ((right-after (point)))
+          (insert "right after\n\\end{flushright}\n\\end{center}\n")
+          (latex-mode)
+          (font-lock-mode 1)
+          (magic-latex-buffer 1)
+          (font-lock-ensure)
+          (remove-overlays)
+          (let ((ml/jit-point (point-max)))
+            (ml/jit-block-aligner (point-min) (point-max))
+            (ml/jit-block-aligner group-line2 (+ group-line2 5))
+            (dolist (pos (list right-before right-after))
+              (let* ((ov (cl-find-if
+                          (lambda (o)
+                            (eq (overlay-get o 'category) 'ml/ov-align-alignment))
+                          (overlays-in pos (1+ pos))))
+                     (disp (and ov (get-text-property 0 'display (overlay-get ov 'before-string)))))
+                (should ov)
+                (should (eq 'right (cadr (plist-get (cdar disp) :align-to))))))))))))
+
+(defconst ml-test/root
+  (file-name-directory
+   (directory-file-name
+    (file-name-directory (or load-file-name buffer-file-name)))))
+
+(defconst ml-test/fixture
+  (expand-file-name "test/fixtures/large-document.tex" ml-test/root))
+
+(defun ml-test/reference-prettify-symbols (beg end)
+  "Run the original one-regexp-per-symbol implementation from BEG to END."
+  (dolist (symbol ml/symbols)
+    (save-excursion
+      (goto-char beg)
+      (let ((regex (car symbol)))
+        (while (ignore-errors (ml/search-regexp regex end nil t))
+          (let* ((old-overlay
+                  (ml/overlay-at
+                   (match-beginning 0) 'category 'ml/ov-pretty))
+                 (priority-base
+                  (and old-overlay
+                       (or (overlay-get old-overlay 'priority) 1)))
+                 (old-display
+                  (and old-overlay (overlay-get old-overlay 'display))))
+            (unless (stringp old-display)
+              (ml/make-pretty-overlay
+               (match-beginning 0) (match-end 0)
+               'priority (when old-overlay (1+ priority-base))
+               'display
+               (propertize
+                (eval (cdr symbol)) 'display old-display)))))))))
+
 (defun ml-test/symbol-snapshot (prettifier content)
   "Run PRETTIFIER over CONTENT and return canonical symbol overlays."
   (with-temp-buffer
