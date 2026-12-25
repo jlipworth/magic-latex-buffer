@@ -708,6 +708,44 @@ BEG END."
       (delete-overlay (overlay-get ov 'partner))
       (delete-overlay ov))))
 
+(defun ml/block-ignored-delimiters (beg end)
+  "Return positions of ignored structural characters in [BEG, END).
+Fontification changes which delimiters are ignored without changing
+the text.  Visit only spans with faces used by the block scanner."
+  (save-match-data
+    (save-excursion
+      (let (ignored)
+        (dolist (face magic-latex-ignored-properties)
+          (let ((pos beg))
+            (while (and (< pos end)
+                        (setq pos (text-property-any pos end 'face face)))
+              (goto-char pos)
+              (setq pos (next-single-property-change pos 'face nil end))
+              (while (re-search-forward "[][{}\\\\]" pos t)
+                (let ((start (match-beginning 0)))
+                  (when (and (> start (point-min))
+                             (memq (get-text-property (1- start) 'face)
+                                   magic-latex-ignored-properties))
+                    (push start ignored)))))))
+        ignored))))
+
+(defun ml/block-scan-state (beg end tick previous)
+  "Return a reusable scan state for [BEG, END], or nil to rescan.
+After an edit the character TICK differs from PREVIOUS.  Skip
+collecting face information on that path.  Also rescan if a syntax
+property can affect a word boundary, including the one after \\end."
+  (when (and (eql tick (car previous))
+             (<= end (point-max))
+             (not (text-property-not-all
+                   beg (min (+ end 5) (point-max)) 'syntax-table nil)))
+    (list tick
+          ;; Syntax tables can be modified in place.
+          (if (equal (cadr previous) (syntax-table))
+              (cadr previous)
+            (copy-syntax-table (syntax-table)))
+          beg end (point-min) (point-max)
+          (ml/block-ignored-delimiters beg (min (1+ end) (point-max))))))
+
 (defun ml/refresh-enclosing-block-overlays (scan-beg end)
   "Update endpoints of existing block overlays starting before SCAN-BEG
 that overlap [SCAN-BEG, END]."
@@ -717,12 +755,22 @@ that overlap [SCAN-BEG, END]."
                  (overlay-buffer owner)
                  (>= (overlay-start ov) (point-min))
                  (< (overlay-start owner) scan-beg))
-        (save-excursion
-          (goto-char (overlay-start ov))
-          (let ((new-end (if (ml/skip-blocks-noerror 1 t)
-                             (point)
-                           (point-max))))
-            (move-overlay ov (overlay-start ov) new-end)))))))
+        (let* ((beg (overlay-start ov))
+               (old-end (overlay-end ov))
+               (tick (buffer-chars-modified-tick))
+               (last (overlay-get ov 'ml/block-scan))
+               (state (ml/block-scan-state beg old-end tick last)))
+          (unless (and state (equal state last))
+            (save-excursion
+              (goto-char beg)
+              (let ((new-end (if (ml/skip-blocks-noerror 1 t)
+                                 (point)
+                               (point-max))))
+                (move-overlay ov beg new-end)
+                (overlay-put ov 'ml/block-scan
+                             (if (and state (= old-end new-end))
+                                 state
+                               (list tick)))))))))))
 
 (defun ml/jit-block-highlighter (beg end)
   (when magic-latex-enable-block-highlight
